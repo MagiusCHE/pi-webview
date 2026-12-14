@@ -27,7 +27,6 @@ public sealed class UserConfigStore
         HistoryLimit = 30,
         StatsBarPosition = "above",
         TimeFormat = "24",
-        KeepAwakeWhileWorking = false,
         AgenticThinking = false,
         AllowRemoteNpmUpdates = false,
         DangerouslyAllowAllNpmScripts = false,
@@ -77,7 +76,6 @@ public sealed class UserConfigStore
                 StatsBarPosition = parsed.StatsBarPosition ?? Default.StatsBarPosition,
                 StatsBarCompact = parsed.StatsBarCompact,
                 TimeFormat = parsed.TimeFormat is "12" or "24" ? parsed.TimeFormat : Default.TimeFormat,
-                KeepAwakeWhileWorking = parsed.KeepAwakeWhileWorking,
                 AgenticThinking = parsed.AgenticThinking,
                 AllowRemoteNpmUpdates = parsed.AllowRemoteNpmUpdates,
                 DangerouslyAllowAllNpmScripts = parsed.DangerouslyAllowAllNpmScripts,
@@ -113,11 +111,6 @@ public sealed class UserConfigStore
         {
             var v = timeFormat.GetString();
             _config.TimeFormat = v is "12" or "24" ? v : Default.TimeFormat;
-        }
-        if (patch.TryGetValue("keepAwakeWhileWorking", out var keepAwake) &&
-            keepAwake.ValueKind is JsonValueKind.True or JsonValueKind.False)
-        {
-            _config.KeepAwakeWhileWorking = keepAwake.GetBoolean();
         }
         if (patch.TryGetValue("historyLimit", out var limit) &&
             limit.ValueKind == JsonValueKind.Number && limit.TryGetInt32(out var n) && n >= 1)
@@ -209,7 +202,6 @@ public sealed class UserConfigStore
         StatsBarPosition = c.StatsBarPosition,
         StatsBarCompact = c.StatsBarCompact,
         TimeFormat = c.TimeFormat,
-        KeepAwakeWhileWorking = c.KeepAwakeWhileWorking,
         AgenticThinking = c.AgenticThinking,
         AllowRemoteNpmUpdates = c.AllowRemoteNpmUpdates,
         DangerouslyAllowAllNpmScripts = c.DangerouslyAllowAllNpmScripts,

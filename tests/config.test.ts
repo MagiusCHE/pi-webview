@@ -62,7 +62,6 @@ test("ConfigStore: default, patch e persistenza", () => {
       historyLimit: 120,
       statsBarPosition: "above",
       timeFormat: "24",
-      keepAwakeWhileWorking: false,
       agenticThinking: false,
       allowRemoteNpmUpdates: false,
       dangerouslyAllowAllNpmScripts: false,
@@ -156,20 +155,6 @@ test("ConfigStore: file corrotto → default senza crash", () => {
     writeFileSync(join(dir, "config.json"), "{non-json!");
     const store = new ConfigStore(dir);
     assert.deepEqual(store.get(), DEFAULT_CONFIG);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("ConfigStore: keepAwakeWhileWorking parte spento e si persiste", () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-webview-keepawake-"));
-  try {
-    assert.equal(new ConfigStore(dir).get().keepAwakeWhileWorking, false);
-    assert.equal(
-      new ConfigStore(dir).patch({ keepAwakeWhileWorking: true }).keepAwakeWhileWorking,
-      true,
-    );
-    assert.equal(new ConfigStore(dir).get().keepAwakeWhileWorking, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

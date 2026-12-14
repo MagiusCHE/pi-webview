@@ -311,6 +311,10 @@ header {
   background: var(--ok);
   box-shadow: 0 0 5px var(--ok);
 }
+.conn-dot.conn-persistent {
+  background: #38bdf8;
+  box-shadow: 0 0 5px #38bdf8;
+}
 .conn-dot.conn-closed {
   background: var(--err);
 }

@@ -482,9 +482,6 @@ export interface UserConfig {
   /** Clock format of the message timestamps. Global UI preference, default
    *  "24": the short label and the tooltip follow it in every runtime. */
   timeFormat?: TimeFormat;
-  /** Keep the host machine awake while pi is working (default off). The
-   *  bridge holds an idle-sleep assertion only during an agent run. */
-  keepAwakeWhileWorking?: boolean;
   /** Global microphone dictation preferences. Device IDs are scoped by runtime
    *  because browser/WebView IDs are opaque and origin-specific. */
   speechToText?: SpeechToTextConfig;
@@ -501,6 +498,7 @@ export type IdeEvent =
   | { type: "browser_context_changed"; context: BrowserPageContext }
   | { type: "browser_context_cleared"; reason?: string }
   | { type: "browser_handoff_adopted" }
+  | { type: "persistent_session"; resumed: boolean }
   | {
       type: "browser_tool_request";
       requestId: string;

@@ -6,7 +6,7 @@ import type { Frame } from "./protocol.ts";
 export type TransportStatus =
   | { state: "connecting"; detail?: string }
   | { state: "open"; detail?: string }
-  | { state: "closed"; detail?: string };
+  | { state: "closed"; detail?: string; code?: number };
 
 export interface Transport {
   send(frame: Frame): void;
@@ -23,8 +23,10 @@ export function createWsTransport(url: string): Transport {
   const statusCbs: Array<(s: TransportStatus) => void> = [];
 
   ws.onopen = () => statusCbs.forEach((cb) => cb({ state: "open", detail: url }));
-  ws.onclose = () =>
-    statusCbs.forEach((cb) => cb({ state: "closed", detail: "connessione chiusa" }));
+  ws.onclose = (event) =>
+    statusCbs.forEach((cb) =>
+      cb({ state: "closed", code: event.code, detail: "connessione chiusa" }),
+    );
   ws.onerror = () =>
     statusCbs.forEach((cb) => cb({ state: "closed", detail: "errore di connessione" }));
   ws.onmessage = (e) => {

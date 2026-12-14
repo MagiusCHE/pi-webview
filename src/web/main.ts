@@ -424,11 +424,6 @@ const els = {
   settingsCliTitle: document.getElementById("settings-cli-title") as HTMLDivElement,
   lang: document.getElementById("lang") as HTMLSelectElement,
   langLabel: document.getElementById("settings-lang-label") as HTMLLabelElement,
-  keepAwake: document.getElementById("keep-awake-while-working") as HTMLInputElement,
-  keepAwakeLabel: document.getElementById(
-    "settings-keep-awake-label",
-  ) as HTMLLabelElement,
-  keepAwakeNote: document.getElementById("settings-keep-awake-note") as HTMLDivElement,
   timeFormat: document.getElementById("settings-time-format") as HTMLSelectElement,
   timeFormatLabel: document.getElementById(
     "settings-time-format-label",
@@ -582,10 +577,10 @@ async function resolveBridgeUrl(): Promise<string | null> {
     }
   }
   const fromQuery = new URLSearchParams(location.search).get("bridge");
-  if (fromQuery) return fromQuery;
+  if (fromQuery) return bridgeUrlWithPageIntent(fromQuery, location.search);
   const fromEnv = (import.meta as unknown as { env?: Record<string, string> }).env
     ?.VITE_BRIDGE_URL;
-  if (fromEnv) return fromEnv;
+  if (fromEnv) return bridgeUrlWithPageIntent(fromEnv, location.search);
   let url: string | null = null;
   try {
     // Non-loopback standalone pages carry the launch token in their URL. The
@@ -614,15 +609,18 @@ let statusState: "open" | "connecting" | "closed" = "connecting";
 /** standalone only: a lost bridge connection is retried every 5s while the
  *  window is ACTIVE (visible), without a page reload */
 let reconnecting = false;
+let persistentSession = false;
+let restoringRemote = false;
 const usesWebSocketBridge =
   runtime.mode === "standalone" || runtime.mode === "browser-extension";
 const demoMode = new URLSearchParams(location.search).has("demo");
 
 function updateStatus(): void {
-  els.connDot.className = `conn-dot conn-${statusState}`;
+  const persistent = persistentSession && statusState === "open";
+  els.connDot.className = `conn-dot conn-${persistent ? "persistent" : statusState}`;
   els.connDot.title =
     statusState === "open"
-      ? t("connected")
+      ? t(persistent ? "connectedPersistent" : "connected")
       : statusState === "connecting"
         ? t("connecting")
         : reconnecting
@@ -877,6 +875,7 @@ function flushLoadingLogs(): void {
 
 async function connect(url: string): Promise<void> {
   transport?.close();
+  persistentSession = restoringRemote = false;
   transport = createWsTransport(url);
   setupTransport(transport);
 }
@@ -935,13 +934,30 @@ const reconnect = new ReconnectLoop({
   },
 });
 
-// becoming visible again is the moment to try immediately (no 5s wait)
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") {
-    reconnect.retryNow();
-    if (statusState === "open" && !demoMode && !startupRpcBlocked)
-      sessionRecovery.retryNow();
+// A phone can wake up with a half-open TCP connection. Probe the bridge,
+// not pi: a busy agent must not trigger a reconnect.
+async function resumeVisiblePage(): Promise<void> {
+  if (document.visibilityState !== "visible") return;
+  reconnect.retryNow();
+  if (statusState !== "open" || demoMode) return;
+  if (persistentSession) {
+    const previous = transport;
+    const response = await ideRequest({ type: "getWorkspace" });
+    if (transport !== previous || statusState !== "open") return;
+    if (!response) {
+      previous?.close();
+      reconnect.start();
+      reconnect.retryNow();
+      return;
+    }
   }
+  if (!startupRpcBlocked) sessionRecovery.retryNow();
+}
+
+document.addEventListener("visibilitychange", resumeVisiblePage);
+window.addEventListener("online", resumeVisiblePage);
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) void resumeVisiblePage();
 });
 
 let browserCompanionOffered = false;
@@ -1078,9 +1094,11 @@ function setupTransport(tr: Transport): void {
         if (runtime.mode === "standalone" && (await offerBrowserCompanionHandoff())) {
           return;
         }
+        if (transport !== tr || statusState !== "open") return;
         // Config must be known before history rendering: presentation-only
         // preferences such as agenticThinking apply to the complete reload.
         await requestConfig();
+        if (transport !== tr || statusState !== "open") return;
         // The host's eager selection broadcast can precede the fresh page's
         // message listener after Reload Window. Request a replay only once the
         // VS Code webview transport is ready; the host can restore its saved
@@ -1095,11 +1113,23 @@ function setupTransport(tr: Transport): void {
       })();
     } else if (s.state === "closed") {
       invalidateSessionRecovery();
+      if (persistentSession) {
+        closeInlineDialog();
+        disarmWaitingResponse();
+        setComposerActivity("connection_closed");
+        switchingSession = piRestarting = false;
+      }
       rpcInputReady = false;
       startupRpcBlocked = false;
       startupRpcQuestionIds.clear();
       endSessionLoading();
       hideBootLoader();
+      // Do not fight the new controller by automatically reconnecting.
+      if (s.code === 4001) {
+        reconnect.stop();
+        appendSystemBox("warn", t("sessionTakenOver"));
+        return;
+      }
       const expectedHandoffClose =
         runtime.mode === "standalone" && browserCompanionHandoffPending;
       // A WebSocket error is normally followed by close: report an established
@@ -1124,19 +1154,23 @@ function setupTransport(tr: Transport): void {
       if (usesWebSocketBridge && !expectedHandoffClose) reconnect.start();
     }
   });
-  tr.onFrame(handleFrame);
+  tr.onFrame((frame) => {
+    if (transport === tr && statusState === "open") handleFrame(frame);
+  });
 }
 
 // --- request/response correlation (rpc and ide) ----------------------------
 
 const pendingRpc = new Map<string, (res: RpcEvent) => void>();
 const pendingIde = new Map<string, (res: IdeResponse) => void>();
+// A retained process can finish requests from the page before a reload.
+const requestPrefix = usesWebSocketBridge ? `${randomId()}-` : "";
 let rpcSeq = 0;
 let ideSeq = 0;
 
 function rpcRequest(
   command: RpcCommandLike,
-  id = `rpc-${++rpcSeq}`,
+  id = `${requestPrefix}rpc-${++rpcSeq}`,
   timeoutMs = 10_000,
 ): Promise<RpcEvent> {
   return new Promise((resolve, reject) => {
@@ -1151,7 +1185,7 @@ function rpcRequest(
 }
 
 function ideRequest(req: IdeRequest): Promise<IdeResponse | null> {
-  const id = `ide-${++ideSeq}`;
+  const id = `${requestPrefix}ide-${++ideSeq}`;
   return new Promise((resolve) => {
     pendingIde.set(id, resolve);
     transport?.send({ channel: "ide", payload: { ...req, id } });
@@ -1177,6 +1211,17 @@ function handleFrame(frame: Frame): void {
         return;
       }
     }
+    // Completed messages and live presentation state will arrive together at
+    // the get_messages boundary. Never render earlier deltas a second time.
+    if (
+      restoringRemote &&
+      (/^(agent_|turn_|message_|tool_execution_|compaction_|queue_update)/.test(
+        payload.type,
+      ) ||
+        (payload.type === "extension_ui_request" &&
+          ["confirm", "input", "select", "editor"].includes(String(payload.method))))
+    )
+      return;
     renderRpcEvent(payload);
     return;
   }
@@ -1205,8 +1250,6 @@ const THEME_KEY: Record<ThemePreference, string> = {
 let themePref: ThemePreference = "system";
 // clock format of the transcript timestamps: global preference, 24-hour default
 let timeFormatPref: TimeFormat = "24";
-// opt-in: keep the host machine awake while pi is working (bridge-side guard)
-let keepAwakeWhileWorking = false;
 
 // limit of messages shown in history (resume and runtime): comes from the
 // config (historyLimit), default 120 — the user changes it in the settings
@@ -1992,11 +2035,6 @@ function applyUiStrings(): void {
   els.lang.title = t("language");
   els.bootLoaderText.textContent = t("loading");
   els.langLabel.textContent = t("language");
-  els.keepAwakeLabel.textContent = t("settingsKeepAwake");
-  els.keepAwakeLabel.title = t("settingsKeepAwakeDesc");
-  els.keepAwake.title = t("settingsKeepAwakeDesc");
-  els.keepAwakeNote.textContent = t("settingsKeepAwakeDesc");
-  els.keepAwake.checked = keepAwakeWhileWorking;
   els.timeFormatLabel.textContent = t("timeFormat");
   els.timeFormat.title = t("timeFormat");
   els.timeFormat24.textContent = t("timeFormat24");
@@ -2218,8 +2256,6 @@ async function requestConfig(): Promise<void> {
       themePref = cfg.theme;
       applyTheme(themePref);
     }
-    keepAwakeWhileWorking = cfg.keepAwakeWhileWorking === true;
-    els.keepAwake.checked = keepAwakeWhileWorking;
     timeFormatPref = cfg.timeFormat === "12" ? "12" : "24";
     els.timeFormat.value = timeFormatPref;
     refreshMessageTimestamps();
@@ -2272,8 +2308,6 @@ function handleIdeResponse(res: IdeResponse): void {
       themePref = cfg.theme;
       applyTheme(themePref);
     }
-    keepAwakeWhileWorking = cfg.keepAwakeWhileWorking === true;
-    els.keepAwake.checked = keepAwakeWhileWorking;
     timeFormatPref = cfg.timeFormat === "12" ? "12" : "24";
     els.timeFormat.value = timeFormatPref;
     refreshMessageTimestamps();
@@ -3221,6 +3255,10 @@ async function pickSession(path: string): Promise<void> {
   const currentIsEmpty = !sessionHasMessages && isNewSession(currentSession());
   const strategy = sessionPickStrategy(runtime.mode, crossWorkspace, currentIsEmpty);
   if (strategy === "switch") {
+    // Route a remote pick through the authenticated handshake to adopt an
+    // existing process rather than opening the same JSONL a second time.
+    if (persistentSession && session?.id && path !== currentSessionPath)
+      return reloadBrowserSession(path);
     switchSession(path);
     return;
   }
@@ -3289,11 +3327,6 @@ els.lang.addEventListener("change", () => {
       },
     });
   }
-});
-
-els.keepAwake.addEventListener("change", () => {
-  keepAwakeWhileWorking = els.keepAwake.checked;
-  persistWebviewConfig({ keepAwakeWhileWorking });
 });
 
 els.timeFormat.addEventListener("change", () => {
@@ -3949,7 +3982,9 @@ function pollSessionTitle(attempts = 10, interval = 4000): void {
 function applySessionState(value: unknown): void {
   if (!value || typeof value !== "object") return;
   const data = value as {
+    sessionId?: string;
     sessionFile?: string;
+    messageCount?: number;
     sessionName?: string;
     model?: { provider?: string; name?: string; id?: string; input?: string[] } | null;
     thinkingLevel?: string;
@@ -3961,9 +3996,12 @@ function applySessionState(value: unknown): void {
   if (data.sessionFile) {
     currentSessionPath = data.sessionFile;
     persistSessionPath();
-    void persistBrowserSessionUrl();
     refreshSessionNotificationOverride();
   }
+  // The remote process can already be running before its first JSONL write.
+  if (persistentSession && data.sessionId) {
+    void persistBrowserSessionUrl(data.sessionId, data.messageCount === 0);
+  } else if (data.sessionFile) void persistBrowserSessionUrl();
   if (data.model) {
     currentModel = data.model;
     modelSupportsVision =
@@ -4026,9 +4064,10 @@ async function recoverSessionData(isCurrent: () => boolean): Promise<boolean> {
   if (!loadingHistoryLoaded || historyLoadFailed) {
     // A metadata retry must never tear down a live assistant/tool renderer.
     if (
-      working ||
-      compacting ||
-      (state.data as { isStreaming?: boolean } | undefined)?.isStreaming
+      !restoringRemote &&
+      (working ||
+        compacting ||
+        (state.data as { isStreaming?: boolean } | undefined)?.isStreaming)
     )
       return false;
     if (!(await refreshSessions(true)) || !current()) return false;
@@ -4136,7 +4175,7 @@ async function refreshSessionsOnce(
   const historyLoaded = await loadHistory();
   if (!isCurrentSession(epoch)) return false;
   updateSteerPlaceholder();
-  if (showResumeNotice && historyLoaded && sessionHasMessages) {
+  if (showResumeNotice && historyLoaded && sessionHasMessages && !working) {
     let info = currentSession();
     if (!info && currentSessionPath) {
       const infoRes = await ideRequest({
@@ -4167,9 +4206,16 @@ async function loadHistory(): Promise<boolean> {
   }
   let loaded = false;
   try {
+    const metadata = rpcRequest(rpc.getEntries(), undefined, SESSION_HISTORY_TIMEOUT_MS);
+    // On reattach, make get_messages the last awaited frame. Its live snapshot
+    // must be painted synchronously before the next WebSocket message task.
+    if (restoringRemote) {
+      await metadata;
+      if (!isCurrentSession(epoch)) return false;
+    }
     const [res, entries] = await Promise.all([
       rpcRequest(rpc.getMessages(), undefined, SESSION_HISTORY_TIMEOUT_MS),
-      rpcRequest(rpc.getEntries(), undefined, SESSION_HISTORY_TIMEOUT_MS),
+      metadata,
     ]);
     if (startupRpcBlocked || !isCurrentSession(epoch)) return false;
     const messages = (res.data as { messages?: unknown[] } | undefined)?.messages;
@@ -4189,7 +4235,25 @@ async function loadHistory(): Promise<boolean> {
       messages,
       entries.success ? entries.data : undefined,
     );
-    renderHistory(history.slice(-historyLimit));
+    const live =
+      restoringRemote && Array.isArray(res.live) ? (res.live as RpcEvent[]) : null;
+    if (live) resetRemotePresentation();
+    renderHistory(
+      history.slice(-historyLimit),
+      live?.some((evt) => evt.type === "agent_start"),
+    );
+    restoringRemote = false;
+    if (live) {
+      // A reattached agent is not startup work: unlock STOP and steering now.
+      endSessionLoading();
+      for (const event of live) {
+        if (event.type === "agent_start") trackWorking(event);
+        else renderRpcEvent(event);
+      }
+      updateSendButton();
+      updateSteerPlaceholder();
+      updateThinkingStopBtn(working && !compacting);
+    }
     seedMessageHistory(messages.slice(-historyLimit));
     // welcome banner: only while the session has no real messages yet (new/
     // empty session) — checked on the DATA, not the DOM (loading logs are
@@ -4370,6 +4434,7 @@ async function reloadBrowserSession(path: string): Promise<void> {
 }
 
 async function resumeSessionInWorkspace(path: string, folder: string): Promise<void> {
+  if (persistentSession) return reloadBrowserSession(path);
   if (!beginSessionTransition()) return;
   let historyLoaded = false;
   try {
@@ -4491,16 +4556,19 @@ async function changeWorkspace(): Promise<void> {
 // Replaces ?new=1 with the current session id. The running WebSocket is
 // untouched; a later browser refresh reconnects to this exact session without
 // exposing its local filesystem path in the address bar.
-async function persistBrowserSessionUrl(): Promise<void> {
+async function persistBrowserSessionUrl(liveId?: string, empty = false): Promise<void> {
   const sessionPath = currentSessionPath;
-  if (runtime.isIDE || !sessionPath) return;
-  let info = sessions.find((session) => session.path === sessionPath);
-  if (!info?.id) {
+  if (runtime.isIDE || (!sessionPath && !liveId)) return;
+  let info = liveId
+    ? { id: liveId }
+    : sessions.find((session) => session.path === sessionPath);
+  if (!info?.id && sessionPath) {
     const res = await ideRequest({ type: "getSessionInfo", path: sessionPath });
     if (res?.ok) info = res.data as SessionInfo;
   }
   if (currentSessionPath !== sessionPath) return;
   if (!info?.id) {
+    if (persistentSession) return; // Do not discard a live id while the file is still empty.
     if (runtime.isBrowserExtension) {
       try {
         await persistBrowserServerNewSessionIntent();
@@ -4524,7 +4592,12 @@ async function persistBrowserSessionUrl(): Promise<void> {
   }
   if (currentSessionPath !== sessionPath) return;
   const next = pageUrlForSession(location.href, info.id);
-  if (next !== location.href) history.replaceState(null, "", next);
+  // An unstarted session exists only in memory. Remember that distinction in
+  // this tab, not in the shared URL, in case the lease expires before use.
+  const pendingId = empty ? info.id : undefined;
+  if (next !== location.href || history.state?.pendingSession !== pendingId) {
+    history.replaceState(empty ? { pendingSession: pendingId } : null, "", next);
+  }
 }
 
 // Reports the materialized session path to every host. IDE companions persist
@@ -6173,8 +6246,9 @@ function handleExtensionUiRequest(evt: RpcEvent): void {
     return;
   }
   const id = evt.id as string | undefined;
+  const source = transport;
   const respond = (payload: Record<string, unknown>) => {
-    if (!id || !transport) return;
+    if (!id || !transport || source !== transport || statusState !== "open") return;
     transport.send({
       channel: "rpc",
       payload: { type: "extension_ui_response", id, ...payload },
@@ -8076,6 +8150,13 @@ function renderRpcEvent(evt: RpcEvent): void {
     initialAgentWaitStartedAt = 0;
     updateSendButton();
     if (evt.reason === "invalid_session") {
+      if (evt.sessionId && history.state?.pendingSession === evt.sessionId) {
+        // No process and no file: retry once with the original empty intent.
+        history.replaceState(null, "", pageUrlForNewSession(location.href));
+        if (runtime.isBrowserExtension)
+          void persistBrowserServerNewSessionIntent().catch(() => {});
+        return;
+      }
       addStatusLine(tpl(t("sessionNotFound"), { id: String(evt.sessionId ?? "") }));
       return;
     }
@@ -9174,6 +9255,14 @@ function renderBrowserContext(context: BrowserPageContext): void {
 }
 
 function renderIdeEvent(evt: IdeEvent): void {
+  if (evt.type === "persistent_session") {
+    persistentSession = true;
+    restoringRemote = evt.resumed;
+    if (restoringRemote) beginSessionLoading();
+    else if (assistantStreamPrepared || compacting) resetRemotePresentation();
+    updateStatus();
+    return;
+  }
   if (evt.type === "browser_handoff_adopted") {
     browserPanelConnection?.send({ type: "handoff_adopted" });
     return;
@@ -9274,8 +9363,20 @@ function contentToText(content: unknown): string {
   return "";
 }
 
+// Drop detached DOM references and timers before restoring the live tail.
+function resetRemotePresentation(): void {
+  closeInlineDialog();
+  if (compacting) finishCompaction(false);
+  breakInternalActivityChain();
+  currentMsg = currentText = thinkingSlot = null;
+  assistantStreamPrepared = false;
+  Object.assign(stream, emptyStream());
+  setComposerActivity("connection_closed");
+  renderNativeQueues([], []);
+}
+
 // faithful history: text, thinking and CARDS of the used tools (like the live view)
-function renderHistory(messages: unknown[]): void {
+function renderHistory(messages: unknown[], running = false): void {
   // The history may arrive while a startup extension is still waiting for
   // input. Rebuilding the thread must not silently discard its live dialog.
   const pendingDialog = inlineDialog?.el;
@@ -9592,7 +9693,11 @@ function renderHistory(messages: unknown[]): void {
     }
     if (ts > 0) lastTs = ts; // base for the next thinking duration
   }
-  promoteHistoryTrailingOutputs();
+  if (running) {
+    // Intermediate results are not final answers until the live run settles.
+    for (const output of historyTrailingOutputs.settle())
+      trailingToolOutputs.record(output);
+  } else promoteHistoryTrailingOutputs();
   finishHistoryAgenticBlock(lastTs);
   runStopEventShown = historyStopShown;
   // Cards created during history reconstruction were detached when their

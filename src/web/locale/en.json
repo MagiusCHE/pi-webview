@@ -113,6 +113,8 @@
     "confirm": "Confirm",
     "connect": "Connect",
     "connected": "connected",
+    "connectedPersistent": "Connected in persistent mode. If you disconnect, pi keeps working on the server. The session closes after 60 idle minutes with no client connected.",
+    "sessionTakenOver": "This session was opened in another client. Reload the page to take it back.",
     "connecting": "connecting…",
     "copied": "Copied",
     "cut": "Cut",
@@ -409,8 +411,6 @@
     "timeFormat": "Time format",
     "timeFormat24": "24-hour (14:30)",
     "timeFormat12": "12-hour (2:30 PM)",
-    "settingsKeepAwake": "Prevent sleep while working",
-    "settingsKeepAwakeDesc": "Keeps the computer from idle-sleeping while pi is working. It cannot veto lid close or a manual sleep, and it needs the piw bridge running on this machine.",
     "timestampDateSeparator": ", "
   }
 }

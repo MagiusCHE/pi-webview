@@ -4,6 +4,11 @@ pi-webview release notes are maintained in English. When a release is prepared, 
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-14
+
+- Remote browser and Chrome Side Panel sessions now show a blue connection dot and keep running when the client disconnects. Reconnecting restores missed messages and ongoing work. Disconnected sessions expire after 60 idle minutes, never during an active run.
+- Removed the **Prevent sleep while working** setting and its host sleep inhibitors.
+
 ## [0.9.1] - 2026-11-24
 
 - On macOS and Linux, companion setup now checks whether Pi’s `PATH` resolves both `piw` and `piw-public` to this installation and shows how to fix it if needed. Shell startup files are left untouched.

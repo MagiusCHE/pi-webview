@@ -112,6 +112,8 @@
     "confirm": "Conferma",
     "connect": "Connetti",
     "connected": "connesso",
+    "connectedPersistent": "Connesso in modalità persistente. Se ti disconnetti, pi continua a lavorare sul server. La sessione si chiude dopo 60 minuti di inattività senza un client connesso.",
+    "sessionTakenOver": "La sessione è stata aperta in un altro client. Ricarica la pagina per riprenderla.",
     "connecting": "connessione…",
     "copied": "Copiato",
     "cut": "Taglia",
@@ -408,8 +410,6 @@
     "timeFormat": "Formato orario",
     "timeFormat24": "24 ore (14:30)",
     "timeFormat12": "12 ore (2:30 PM)",
-    "settingsKeepAwake": "Evita lo standby durante il lavoro",
-    "settingsKeepAwakeDesc": "Impedisce lo standby per inattività del computer finché pi sta lavorando. Non blocca la chiusura del coperchio né lo standby manuale e richiede il bridge piw sul computer.",
     "timestampDateSeparator": " alle "
   }
 }

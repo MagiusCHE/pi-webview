@@ -57,6 +57,23 @@ export function effectiveClientAddress(
   return firstForwardedValue(forwardedFor) ?? peerAddress;
 }
 
+/** Remote endpoint selection is separate from authentication. A non-local
+ * Host also covers connections to the machine's own LAN/Tailscale address. */
+export function isRemoteConnection(
+  authority: string | undefined,
+  peerAddress: string | undefined,
+  forwardedFor: ForwardedHeader,
+): boolean {
+  if (!isLoopbackAddress(effectiveClientAddress(peerAddress, forwardedFor))) return true;
+  if (!authority) return false;
+  try {
+    const host = new URL(`ws://${authority}`).hostname.replace(/\.$/, "");
+    return host !== "localhost" && host !== "[::1]" && !isLoopbackAddress(host);
+  } catch {
+    return false;
+  }
+}
+
 /** Trusts the browser-facing WebSocket scheme only from a loopback proxy. */
 export function websocketProtocol(
   peerAddress: string | undefined,

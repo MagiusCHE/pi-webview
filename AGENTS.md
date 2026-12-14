@@ -328,12 +328,20 @@ indicata sopra, incluso il VSIX Visual Studio compilato tramite Wine su Linux.
   con `get_state`. Vedi `docs/concept/0006-session-readiness-recovery.md`.
 - **Riconnessione standalone**: la pagina browser ritenta la connessione al
   bridge ogni 5 s solo con `document.visibilityState === "visible"` e tenta
-  subito quando torna visibile; quando il bridge è di nuovo su, la spia torna
-  verde e la stessa sessione viene ripresa senza reload
+  subito quando torna visibile; quando il bridge è di nuovo su, la stessa
+  sessione viene ripresa senza reload
   (la URL contiene l'id, e ogni tentativo ri-risolve `bridge-config.json`, quindi
   funziona anche se il token è stato ruotato su loopback). Logica in
   `src/web/reconnect.ts` (`ReconnectLoop`), non duplicata negli host IDE e nei
-  companion
+  companion. In loopback (spia verde) la chiusura del socket ferma pi. Per un
+  endpoint remoto, anche in Chrome, il bridge conferma `persistent_session`
+  (spia azzurra) e mantiene il processo fino a 60 minuti consecutivi senza
+  client né lavoro (`agent_settled`, non `agent_end`; compaction inclusa).
+  Un canale trattenuto impedisce lo shutdown idle del bridge. Il riaggancio
+  autenticato per id, anche dalla dropdown, sostituisce il socket precedente
+  (4001, niente retry). `get_messages` resta autoritativo: `live` aggiunge
+  solo lo stato volatile al confine della risposta (stream incompleto, tool,
+  interazione e ultimo `queue_update`), mai comandi da reinviare.
 - **Steering — pi è l'unica fonte autoritativa**: la webview invia subito a pi
   (`prompt` con `streamingBehavior: "steer"`, oppure `steer` durante la
   compaction), rende la coda esclusivamente da `queue_update` e usa
@@ -368,7 +376,8 @@ indicata sopra, incluso il VSIX Visual Studio compilato tramite Wine su Linux.
   linkati/rimossi insieme dall'estensione pi
   (`~/.local/bin` su Unix, shim `.cmd` in `%APPDATA%\\npm` su Windows)
 - **Refresh standalone**: la pagina sostituisce `?new=1` con `?s=<sessionId>`
-  appena pi espone il file sessione. Il path locale non compare nell'URL: al
+  appena pi espone il file sessione (in remoto basta l’id di `get_state`,
+  anche prima della prima scrittura). Il path locale non compare nell'URL: al
   refresh il bridge risolve l'id e riprende la sessione nel `cwd` salvato nel
   suo header
 - **Runtime**: `src/web/environment.ts` rileva la modalità all'avvio

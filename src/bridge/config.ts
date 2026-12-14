@@ -24,7 +24,6 @@ export const DEFAULT_CONFIG: UserConfig = {
   historyLimit: 120,
   statsBarPosition: "above",
   timeFormat: "24",
-  keepAwakeWhileWorking: false,
   agenticThinking: false,
   allowRemoteNpmUpdates: false,
   dangerouslyAllowAllNpmScripts: false,

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Standalone bridge (plans 0001 + 0005): exposes `pi --mode rpc` over a local
-// WebSocket (127.0.0.1 + token) with multiple sessions. Each WS connection is
-// a dedicated channel with its OWN pi process: the intent (new session or
+// WebSocket with multiple sessions. Each channel owns a pi process and has
+// at most one attached socket. Remote channels survive disconnects. The intent (new or
 // resume) is declared by the client in the WS query (?new=1 / ?sessionId=<id>).
 // Transparent bidirectional forwarding of JSONL frames per channel — no
 // broadcast between clients.
@@ -35,7 +35,7 @@ import { resolvePi } from "./spawn.ts";
 import { cliFlagArgs, fetchAvailableCliFlags } from "./cli-flags.ts";
 import { createMockIde } from "./mock-ide.ts";
 import { ConfigStore, readCompactionSettings, readThinkingSettings } from "./config.ts";
-import { SleepGuard } from "./sleep-guard.ts";
+import { PersistentSession } from "./persistent-session.ts";
 import { compactHistoryResponse } from "../ide/agent-stop.ts";
 import {
   listSessions,
@@ -97,6 +97,7 @@ import {
   bindHosts,
   effectiveClientAddress,
   isLoopbackAddress,
+  isRemoteConnection,
   normalizeBindIp,
   websocketProtocol,
 } from "./bind.ts";
@@ -249,7 +250,7 @@ function serveStatic(root: string, req: IncomingMessage, res: ServerResponse): v
 type Intent =
   | { kind: "default"; workspaceDir?: string }
   | { kind: "new"; workspaceDir?: string }
-  | { kind: "session"; sessionPath: string }
+  | { kind: "session"; sessionPath: string; sessionId?: string }
   | { kind: "invalid-session"; sessionId: string };
 
 type LaunchIntent = { cwd: string; createdAt: number };
@@ -259,7 +260,7 @@ function parseIntent(url: URL, launchIntents: Map<string, LaunchIntent>): Intent
   if (sessionId) {
     const sessionPath = sessionPathForId(sessionId);
     return sessionPath
-      ? { kind: "session", sessionPath }
+      ? { kind: "session", sessionPath, sessionId }
       : { kind: "invalid-session", sessionId };
   }
   const legacySessionPath = url.searchParams.get("session");
@@ -301,13 +302,6 @@ function main(): void {
   const launchIntents = new Map<string, LaunchIntent>();
   const mockIde = opts.mockIde ? createMockIde((m) => console.error(m)) : null;
   const configStore = new ConfigStore();
-  // Idle-sleep guard: opt-in preference, armed only while an agent run is
-  // active. It follows the pi event stream, so a bridge that is merely idle
-  // (the common case with the Chrome side panel) never holds an assertion.
-  const sleepGuard = new SleepGuard({
-    enabled: () => configStore.get().keepAwakeWhileWorking === true,
-    log: (message) => console.error(`[bridge] ${message}`),
-  });
   const browserControls = new Map<string, Channel>();
   let availableCliFlagsPromise: ReturnType<typeof fetchAvailableCliFlags> | null = null;
   const availableCliFlags = () => {
@@ -522,12 +516,10 @@ function main(): void {
     return server;
   };
 
-  // --- channel: one WS connection + its pi process --------------------------
+  // --- channel: one pi process and its current WebSocket --------------------
   interface Channel {
-    ws: WebSocket;
-    workspaceDir: string;
-    pi: PiProcess;
-    controlCapability: string;
+    matches: (sessionId: string | null, path?: string) => boolean;
+    readonly detached: boolean;
     requestBrowserTool: (
       operation: BrowserPageToolOperation,
       signal?: AbortSignal,
@@ -538,23 +530,27 @@ function main(): void {
       domMode?: BrowserDomMode,
       expectedHost?: string,
     ) => Promise<BrowserToolPayload>;
-    attach: (ws: WebSocket) => void;
+    attach: (ws: WebSocket, handoff: boolean) => void;
     dispose: () => void;
   }
 
   const createChannel = (
     ws: WebSocket,
     intent: Exclude<Intent, { kind: "invalid-session" }>,
+    remote: boolean,
   ): Channel => {
-    let activeWs = ws;
+    let activeWs: WebSocket | null = ws;
+    let processEnded = false;
+    let currentSessionId = intent.kind === "session" ? intent.sessionId : undefined;
+    const persistent = remote ? new PersistentSession(() => dispose()) : null;
     const controlCapability = randomBytes(24).toString("hex");
     const browserToolBroker = new BrowserToolBroker();
     const extensionUiState = new ExtensionUiState();
     const send = (frame: Frame) => {
       if (frame.channel === "rpc") extensionUiState.record(frame.payload as RpcEvent);
-      const text = JSON.stringify(frame);
-      log(`→ ui ${redactDebugFrame(frame).slice(0, 200)}`);
-      if (activeWs.readyState === WebSocket.OPEN) activeWs.send(text);
+      if (activeWs?.readyState !== WebSocket.OPEN) return;
+      if (opts.debug) log(`→ ui ${redactDebugFrame(frame).slice(0, 200)}`);
+      activeWs.send(JSON.stringify(frame));
     };
 
     const respond = (id: string, payload: Omit<IdeResponse, "id">) =>
@@ -592,24 +588,46 @@ function main(): void {
         ...cliFlagArgs(flags),
         ...trust.launchArgs(),
       ];
+      processEnded = false;
       lastPiCommandLine = `${piCommand} --mode rpc ${args.join(" ")}`.trim();
       const proc = new PiProcess(
         piCommand,
         {
           onEvent: (event) => {
-            sleepGuard.track(event);
-            send({
-              channel: "rpc",
-              payload: compactHistoryResponse(event as RpcEvent),
-            });
+            if (proc !== pi || disposed) return;
+            if (persistent) {
+              persistent.record(event as RpcEvent);
+              if (event.type === "response" && event.success) {
+                if (event.command === "get_state") {
+                  const state = event.data as {
+                    sessionId?: string;
+                    sessionFile?: string;
+                  };
+                  currentSessionId = state.sessionId;
+                  currentSessionPath = state.sessionFile ?? currentSessionPath;
+                } else if (event.command === "get_messages") {
+                  event.live = persistent.snapshot();
+                } else if (
+                  (event.command === "switch_session" ||
+                    event.command === "new_session") &&
+                  !(event.data as { cancelled?: boolean } | undefined)?.cancelled
+                ) {
+                  // Failed or cancelled switches must not drop the live lease.
+                  currentSessionId = undefined;
+                  persistent.reset();
+                }
+              }
+            }
+            send({ channel: "rpc", payload: compactHistoryResponse(event as RpcEvent) });
           },
           onBoot: () => {
+            if (proc !== pi || disposed) return;
+            persistent?.reset();
             modelFallback.reset();
             extensionUiState.clear();
           },
           onExit: (_code, _signal, error, kind) => {
-            // a run that dies with the process must not leave the host awake
-            sleepGuard.release();
+            persistent?.reset();
             if (kind === "config" && modelFallback.use()) {
               // The saved session model no longer exists: relaunch on the
               // default model of new sessions and tell the user about it.
@@ -631,6 +649,9 @@ function main(): void {
               restartPi(currentSessionPath, activeCliFlags, []);
               return;
             }
+            // Never retain an exhausted process for the next reconnect.
+            processEnded = true;
+            if (!activeWs) return dispose();
             // Definitive failure (crash loop exhausted or unusable default
             // model): unlock the webview and show the error with the hint.
             send({
@@ -717,6 +738,7 @@ function main(): void {
     const switchWorkspace = (newCwd: string, sessionPath?: string): Promise<void> =>
       new Promise((resolve) => {
         workspaceDir = newCwd;
+        currentSessionId = undefined;
         currentSessionPath = sessionPath;
         pi.dispose();
         activeCliFlags = readSessionCliFlags(sessionPath ?? "");
@@ -1101,6 +1123,11 @@ function main(): void {
       }
       if (req.type === "deleteSession") {
         try {
+          // A detached process must not recreate a deleted session on its next write.
+          for (const other of channels) {
+            if (other !== channel && other.detached && other.matches(null, req.path))
+              other.dispose();
+          }
           deleteSessionFile(req.path);
           respond(req.id ?? "", { ok: true });
         } catch (err) {
@@ -1164,7 +1191,7 @@ function main(): void {
         mockIde.handle(req, (out) => {
           const text = JSON.stringify(out);
           log(`→ ui ${text.slice(0, 200)}`);
-          if (activeWs.readyState === WebSocket.OPEN) activeWs.send(text);
+          if (activeWs?.readyState === WebSocket.OPEN) activeWs.send(text);
         });
       } else {
         respond(req.id ?? "", {
@@ -1183,7 +1210,12 @@ function main(): void {
         return;
       }
       if (frame.channel === "rpc") {
-        const payload = frame.payload as { type?: string; sessionPath?: string };
+        const payload = frame.payload as {
+          type?: string;
+          sessionPath?: string;
+          id?: string;
+        };
+        if (payload.type === "extension_ui_response") persistent?.answered(payload.id);
         const recoverNewSession = shouldRestartPiForNewSession(payload.type, pi.running);
         if (payload.type === "switch_session" && payload.sessionPath) {
           currentSessionPath = payload.sessionPath;
@@ -1208,36 +1240,61 @@ function main(): void {
     const dispose = (): void => {
       if (disposed) return;
       disposed = true;
+      persistent?.dispose();
       pi.dispose();
       browserToolBroker.dispose();
       browserControls.delete(controlCapability);
       channels.delete(channel);
       browserHandoffs.removeChannel(channel);
+      startIdleTimer();
     };
-    const bindSocket = (socket: WebSocket): void => {
-      socket.on("message", handleSocketMessage);
+    const bindSocket = (socket: WebSocket, resumed: boolean): void => {
+      socket.on("message", (data) => {
+        if (!disposed && socket === activeWs) handleSocketMessage(data);
+      });
       socket.on("close", () => {
-        if (socket !== activeWs) return;
-        log("channel closed (active client closed)");
-        dispose();
+        if (disposed || socket !== activeWs) return;
+        activeWs = null;
+        if (!persistent || processEnded) return dispose();
+        browserToolBroker.dispose();
+        persistent.detach();
+        log("remote client detached; retaining pi");
       });
-      socket.on("error", () => {
-        if (socket === activeWs) dispose();
+      socket.on("error", () => socket.terminate());
+      if (!persistent) return;
+      persistent.attach();
+      send({ channel: "ide", payload: { type: "persistent_session", resumed } });
+      // A phone can disappear without closing TCP. Native WebSocket pong does
+      // not depend on the page running JavaScript in the background.
+      let awaitingPong = false;
+      socket.on("pong", () => {
+        awaitingPong = false;
       });
+      const heartbeat = setInterval(() => {
+        if (socket.readyState !== WebSocket.OPEN) return;
+        if (awaitingPong) return socket.terminate();
+        awaitingPong = true;
+        socket.ping();
+      }, 30_000);
+      socket.once("close", () => clearInterval(heartbeat));
     };
-    const attach = (nextWs: WebSocket): void => {
+    const attach = (nextWs: WebSocket, handoff: boolean): void => {
       if (disposed) {
         nextWs.close(1011, "channel closed");
         return;
       }
       const previous = activeWs;
       activeWs = nextWs;
-      channel.ws = nextWs;
-      bindSocket(nextWs);
-      send({ channel: "ide", payload: { type: "browser_handoff_adopted" } });
+      if (previous && !handoff) browserToolBroker.dispose();
+      browserHandoffs.removeChannel(channel);
+      bindSocket(nextWs, true);
+      if (handoff) send({ channel: "ide", payload: { type: "browser_handoff_adopted" } });
       for (const payload of extensionUiState.events()) send({ channel: "rpc", payload });
-      if (previous.readyState === WebSocket.OPEN) previous.close(1000, "handoff");
-      log("channel adopted by browser companion");
+      if (previous?.readyState === WebSocket.OPEN) {
+        if (handoff) previous.close(1000, "handoff");
+        else previous.close(4001, "session taken over");
+      }
+      log("channel reattached");
     };
 
     const requestBrowserTool = (
@@ -1292,15 +1349,17 @@ function main(): void {
         expectedHost,
       );
     channel = {
-      ws,
-      workspaceDir,
-      pi,
-      controlCapability,
+      matches: (id, path) =>
+        !!persistent &&
+        ((!!id && id === currentSessionId) || (!!path && path === currentSessionPath)),
+      get detached() {
+        return activeWs === null;
+      },
       requestBrowserTool,
       attach,
       dispose,
     };
-    bindSocket(ws);
+    bindSocket(ws, false);
     channels.add(channel);
     browserControls.set(controlCapability, channel);
     log(`client connected (total channels: ${channels.size})`);
@@ -1308,13 +1367,11 @@ function main(): void {
   };
 
   // --- idle shutdown ----------------------------------------------------------
-  // Automatic shutdown after `idleTimeoutMs` with NO connected client:
-  // an open WebSocket connection is already the activity signal (no explicit
-  // keep-alive needed); the countdown starts when the last tab closes.
+  // A retained remote channel keeps the bridge alive even without a socket.
   let activeConnections = 0;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
   const startIdleTimer = () => {
-    if (opts.idleTimeoutMs <= 0 || activeConnections > 0) return;
+    if (opts.idleTimeoutMs <= 0 || activeConnections > 0 || channels.size > 0) return;
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
       console.log(`[bridge] no client for ${opts.idleTimeoutMs / 1000}s — shutting down`);
@@ -1343,10 +1400,27 @@ function main(): void {
         ws.close(1008, "invalid or expired handoff");
         return;
       }
-      handoffChannel.attach(ws);
+      handoffChannel.attach(ws, true);
       return;
     }
+    const remote = isRemoteConnection(
+      req.headers.host,
+      req.socket.remoteAddress,
+      req.headers["x-forwarded-for"],
+    );
+    // Resolve live ids first: pi may not have materialized the JSONL yet.
+    const sessionId = url.searchParams.get("sessionId");
+    if (remote && sessionId) {
+      for (const existing of channels) {
+        if (existing.matches(sessionId)) return existing.attach(ws, false);
+      }
+    }
     const intent = parseIntent(url, launchIntents);
+    if (remote && intent.kind === "session") {
+      for (const existing of channels) {
+        if (existing.matches(null, intent.sessionPath)) return existing.attach(ws, false);
+      }
+    }
     if (intent.kind === "invalid-session") {
       ws.send(
         JSON.stringify({
@@ -1361,7 +1435,7 @@ function main(): void {
       );
       return;
     }
-    createChannel(ws, intent);
+    createChannel(ws, intent, remote);
   });
 
   // --- startup ---------------------------------------------------------------
@@ -1400,7 +1474,6 @@ function main(): void {
 
   // --- shutdown ---------------------------------------------------------------
   const shutdown = (code: number) => {
-    sleepGuard.release();
     for (const ch of channels) ch.dispose();
     wss.close();
     for (const server of servers) {

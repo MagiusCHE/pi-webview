@@ -132,6 +132,14 @@ If a managed `piw` bridge is already active, the launcher shows its port and ask
 
 The generated URL contains a private bearer credential. Expose the selected address only on a trusted network and do not publish, log, or share the URL.
 
+### Persistent remote sessions
+
+A **blue dot** means the browser or Chrome Side Panel is connected to a remote `piw` server in persistent mode. You can put your phone to sleep or close the tab: pi keeps working on the server. Return to the same page or select the session from the remote session picker to catch up on messages and follow the current response. If another remote client opens the same session, it takes control. The previous client disconnects rather than competing for control.
+
+The server releases the process only after **60 consecutive minutes with no client connected and no work in progress**. If an agent finishes while you are away, the hour starts when it finishes. Saved history remains available after expiry. This does not keep the server computer awake or protect a running task from a bridge restart or shutdown.
+
+Loopback connections (`localhost`, `127.0.0.1`, `::1`) stay green and close their pi process on disconnect. A red dot means the client is disconnected.
+
 ### One bridge per system
 
 `piw` is single-instance: if a bridge is already running, a new invocation **does not start a second one** — it just opens a new browser tab (with a new session). The active bridge is recorded in `~/.pi/pi-webview/bridge.json` and validated at every startup (pid + health check), so a crash never leaves a stale lock.
@@ -179,7 +187,7 @@ kill <pid>                          # Linux/macOS — on Windows: taskkill /PID 
 
 ### Automatic shutdown
 
-The bridge shuts down by itself after **1 minute with no open session** (no connected tab) — the browser connection is the activity signal, no keep-alive needed. The next `piw` starts it again. To disable it (debug): `piw --no-idle`.
+By default the bridge shuts down **1 minute** after the last client disconnects and no persistent remote sessions remain. The next `piw` starts it again. `piw --no-idle` and `piw-public` disable bridge shutdown, not the 60-minute expiry of individual disconnected sessions.
 
 ## Install
 
@@ -312,7 +320,7 @@ The companion spawns `pi --mode rpc` and bridges the UI via `postMessage` (same 
 - **Editor and browser context** — editor selection is available in the VS Code sidebar. The Chrome companion keeps active-page URL/title visible and attached to prompts, adds the current page selection, and offers consent-gated complete/targeted DOM, viewport-screenshot, visual/coordinate click, CSS mutation, navigation, scrolling and structured page-action tools
 - **Built-in commands** — `/compact`, `/new` and `/name` map to their webview actions. Terminal-only commands are blocked locally with an explanatory chat message instead of being sent to the model
 - **Header controls** — session picker, connection state, reload and live update shield
-- **Automatic reconnect (browser)** — if the bridge is restarted or disappears, the page retries every 5 seconds while the window/tab is active (and immediately when it becomes visible again). When the bridge is back the status dot turns green again and the same session resumes without a manual page reload
+- **Automatic reconnect (browser)** — if the bridge is restarted or disappears, the page retries every 5 seconds while the window/tab is active (and immediately when it becomes visible again). When the bridge is back the status dot turns green (local) or blue (remote) and the same session resumes without a manual page reload
 - **Extension status** — `setStatus`/`setWidget` output rendered in the footer; placement, compactness and hidden sources are configurable
 - **Themes and localization** — light/dark/system themes and Italian/English UI
 - **Settings modal** — webview preferences include language, theme, history limit, Agentic thinking, notification defaults, status-bar layout and hidden sources. Staged pi.dev settings include new-session model/thinking defaults and dynamic extension CLI flags

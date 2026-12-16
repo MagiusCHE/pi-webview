@@ -335,4 +335,4 @@ The Chrome companion declares `<all_urls>` host access because Chrome requires i
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). The bundled Material Design Icons webfont by Pictogrammers is licensed separately under Apache 2.0. Its notice and license are included in `dist/web/fonts/`.

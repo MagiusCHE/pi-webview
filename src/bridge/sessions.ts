@@ -8,10 +8,12 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   closeSync,
+  fsyncSync,
   openSync,
   readdirSync,
   readFileSync,
   readSync,
+  renameSync,
   statSync,
   mkdirSync,
   writeFileSync,
@@ -176,22 +178,8 @@ export function deleteSessionFile(path: string): void {
 
 // A session can exceed V8's maximum string length. Frame bytes incrementally
 // so only one JSONL record (not the whole conversation) needs to fit in a string.
-function scanSession(
-  path: string,
-  visit: (entry: Record<string, unknown>) => void,
-): void {
-  const parser = createJsonlParser((line) => {
-    if (!line.trim()) return;
-    let entry: unknown;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      return; // Skip malformed records, including a partially written tail.
-    }
-    if (entry && typeof entry === "object" && !Array.isArray(entry)) {
-      visit(entry as Record<string, unknown>);
-    }
-  });
+function scanSessionLines(path: string, visit: (line: string) => void): void {
+  const parser = createJsonlParser(visit);
   const fd = openSync(path, "r");
   try {
     const buffer = Buffer.allocUnsafe(64 * 1024);
@@ -204,6 +192,19 @@ function scanSession(
   } finally {
     closeSync(fd);
   }
+}
+
+function parseSessionLine(line: string): Record<string, unknown> | undefined {
+  if (!line.trim()) return;
+  try {
+    const entry: unknown = JSON.parse(line);
+    if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+      return entry as Record<string, unknown>;
+    }
+  } catch {
+    // Pi ignores malformed records, including a partially written tail.
+  }
+  return undefined;
 }
 
 function readSessionInfo(info: SessionInfo): SessionMetadata {
@@ -223,7 +224,9 @@ function readSessionInfo(info: SessionInfo): SessionMetadata {
   let compactionCount = 0;
   let lastActivity: number | undefined;
   let lastEventAt: number | undefined;
-  scanSession(info.path, (entry) => {
+  scanSessionLines(info.path, (line) => {
+    const entry = parseSessionLine(line);
+    if (!entry) return;
     if (entry.type !== "session" && typeof entry.timestamp === "string") {
       const eventTs = Date.parse(entry.timestamp);
       if (Number.isFinite(eventTs)) lastEventAt = eventTs;
@@ -347,14 +350,7 @@ export function forkSession(
   workspace: string,
   dir: string = defaultSessionDir(),
 ): { path: string } {
-  const entries = readSessionEntries(sourcePath);
-  return {
-    path: writeSessionCopy(entries, {
-      workspace,
-      parentSession: sourcePath,
-      dir,
-    }),
-  };
+  return { path: writeSessionCopy(sourcePath, workspace, dir, "fork") };
 }
 
 // Move of a session into another workspace: the conversation is copied with
@@ -367,77 +363,90 @@ export function moveSession(
   workspace: string,
   dir: string = defaultSessionDir(),
 ): { path: string } {
-  const entries = readSessionEntries(sourcePath);
-  const header = sessionHeader(entries);
-  const parent =
-    typeof header.parentSession === "string" ? header.parentSession : undefined;
-  const path = writeSessionCopy(entries, { workspace, parentSession: parent, dir });
-  rmSync(sourcePath, { force: true });
+  const before = statSync(sourcePath);
+  const path = writeSessionCopy(sourcePath, workspace, dir, "move");
+  try {
+    // A terminating pi or a second window could still have appended entries.
+    const after = statSync(sourcePath);
+    if (
+      before.dev !== after.dev ||
+      before.ino !== after.ino ||
+      before.size !== after.size ||
+      before.mtimeMs !== after.mtimeMs
+    ) {
+      throw new Error("source session changed during the move");
+    }
+    unlinkSync(sourcePath);
+  } catch (error) {
+    rmSync(path, { force: true });
+    throw error;
+  }
+  infoCache.delete(sourcePath);
   return { path };
 }
 
-function readSessionEntries(sourcePath: string): Record<string, unknown>[] {
-  const entries = readFileSync(sourcePath, "utf-8")
-    .split("\n")
-    .map((line) => {
-      try {
-        return JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        return null;
-      }
-    })
-    .filter((e): e is Record<string, unknown> => e !== null);
-  sessionHeader(entries);
-  return entries;
-}
-
-function sessionHeader(entries: Record<string, unknown>[]): Record<string, unknown> {
-  const header = entries.find((e) => e.type === "session");
-  if (!header) throw new Error("invalid source session (no header)");
-  return header;
-}
-
 function writeSessionCopy(
-  entries: Record<string, unknown>[],
-  {
-    workspace,
-    parentSession,
-    dir,
-  }: { workspace: string; parentSession?: string; dir: string },
+  sourcePath: string,
+  workspace: string,
+  dir: string,
+  action: "fork" | "move",
 ): string {
-  const header = sessionHeader(entries);
   const id = randomUUID();
   const timestamp = new Date().toISOString();
-  const newHeader = {
-    type: "session",
-    version: header.version ?? 3,
-    id,
-    timestamp,
-    cwd: workspace,
-    parentSession,
-  };
   const projDir = join(dir, encodeProjectFolder(workspace));
   mkdirSync(projDir, { recursive: true });
   const fileTimestamp = timestamp.replace(/[:.]/g, "-");
   const newPath = join(projDir, `${fileTimestamp}_${id}.jsonl`);
 
-  writeFileSync(newPath, JSON.stringify(newHeader) + "\n", { flag: "wx" });
-  for (const entry of entries) {
-    if (entry.type === "session") continue;
-    let copiedEntry = entry;
-    if (
-      entry.type === "custom" &&
-      entry.customType === SESSION_SETTINGS_CUSTOM_TYPE &&
-      entry.data &&
-      typeof entry.data === "object"
-    ) {
-      const data = { ...(entry.data as Record<string, unknown>) };
-      delete data.browserToolPermissions;
-      copiedEntry = { ...entry, data };
+  // Keep partial copies out of session discovery. Only publish a complete,
+  // flushed file, even if a large copy runs out of disk space midway.
+  const staging = `${newPath}.tmp`;
+  const fd = openSync(staging, "wx", 0o600);
+  try {
+    try {
+      let hasHeader = false;
+      scanSessionLines(sourcePath, (line) => {
+        const entry = parseSessionLine(line);
+        if (!hasHeader) {
+          if (!line.trim()) return;
+          if (entry?.type !== "session")
+            throw new Error("invalid source session (no header)");
+          hasHeader = true;
+          line = JSON.stringify({
+            ...entry,
+            version: entry.version ?? 3,
+            id,
+            timestamp,
+            cwd: workspace,
+            parentSession: action === "fork" ? sourcePath : entry.parentSession,
+          });
+        } else if (entry?.type === "session") {
+          throw new Error("invalid source session (duplicate header)");
+        } else if (
+          entry?.type === "custom" &&
+          entry.customType === SESSION_SETTINGS_CUSTOM_TYPE &&
+          entry.data &&
+          typeof entry.data === "object"
+        ) {
+          // Session-scoped browser grants never transfer to a new session.
+          delete (entry.data as Record<string, unknown>).browserToolPermissions;
+          line = JSON.stringify(entry);
+        }
+        // Preserve other lines, including unknown records, without collecting
+        // the conversation or re-serializing large tool results and images.
+        writeFileSync(fd, line + "\n");
+      });
+      if (!hasHeader) throw new Error("invalid source session (no header)");
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
     }
-    appendFileSync(newPath, JSON.stringify(copiedEntry) + "\n");
+    renameSync(staging, newPath);
+    return newPath;
+  } catch (error) {
+    rmSync(staging, { force: true });
+    throw error;
   }
-  return newPath;
 }
 
 function projectFolderMatches(folder: string, workspace: string): boolean {

@@ -124,7 +124,12 @@ export function renderAnsiToHtml(text: string): string {
   return output;
 }
 
-/** Strip terminal control sequences for plain-text tooltips. */
+/** Native title tooltips cannot use web fonts. Use standard Unicode for md-flash. */
+export function statusTooltipText(text: string): string {
+  return stripAnsi(text).replaceAll("\u{f0241}", "⚡");
+}
+
+/** Strip terminal control sequences from plain text. */
 export function stripAnsi(text: string): string {
   return text
     .replace(/\u001b\[[0-9;]*[A-Za-z]/g, "")

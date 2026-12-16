@@ -189,4 +189,4 @@ Development is done on Linux, but the deploy targets **Linux, macOS and Windows*
 
 ## License
 
-MIT
+MIT. The unmodified Material Design Icons webfont (`@mdi/font` 7.4.47) is distributed under Apache 2.0. Its [upstream notice](src/web/public/fonts/materialdesignicons-LICENSE.txt) and [license](src/web/public/fonts/Apache-2.0.txt) ship with the font in every web build.

@@ -3,6 +3,15 @@
    uniform copy buttons, loader in the thinking block.
    Tokens derived from --vscode-* with standalone fallback (D7). */
 
+/* Nerd Fonts uses the original Material Design Icons code points. Restrict
+   this face to that private-use range so ordinary text keeps its UI font. */
+@font-face {
+  font-family: "Pi Status Icons";
+  src: url("/fonts/materialdesignicons-7.4.47.woff2") format("woff2");
+  unicode-range: U+F0001-F1D17;
+  font-display: swap;
+}
+
 :root {
   --font-sans: var(
     --vscode-font-family,
@@ -2929,7 +2938,7 @@ footer {
   text-overflow: ellipsis;
   white-space: nowrap;
   padding: 4px 8px;
-  font-family: var(--font-mono);
+  font-family: "Pi Status Icons", var(--font-mono);
   font-size: 12px;
   color: var(--fg-secondary);
   background: var(--bg);
@@ -3354,6 +3363,7 @@ body.stats-bar-expanded .stats-slot + .stats-slot::before {
   text-overflow: ellipsis;
   white-space: nowrap;
   font: inherit;
+  font-family: "Pi Status Icons", var(--font-sans);
   font-variant-numeric: tabular-nums;
   color: inherit;
   text-align: left;

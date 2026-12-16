@@ -4,6 +4,11 @@ pi-webview release notes are maintained in English. When a release is prepared, 
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-16
+
+- Fixed moving and forking very large sessions between workspaces. Moves now open the copied session directly and show any copy error in the chat.
+- Extension status messages now display Material Design Icons, including the token-speed lightning bolt, without an installed Nerd Font or an external font download.
+
 ## [0.10.1] - 2026-12-16
 
 - Fixed very large sessions disappearing from workspace lists or failing to open by ID. The standalone bridge and VS Code companion now read session metadata incrementally and preserve stop markers without asking Pi to serialize the entire session file in one response.

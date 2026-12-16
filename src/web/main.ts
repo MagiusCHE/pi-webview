@@ -143,7 +143,7 @@ import type { LinkImage } from "../ide/link-image.ts";
 import { ChatSearch } from "./chat-search.ts";
 import { SessionRecovery } from "./session-recovery.ts";
 import { recoverableStatuses } from "../ide/extension-ui-state.ts";
-import { renderAnsiToHtml, stripAnsi } from "./ansi.ts";
+import { renderAnsiToHtml, statusTooltipText, stripAnsi } from "./ansi.ts";
 import {
   streamedToolFilePath,
   streamedToolPath,
@@ -1184,14 +1184,17 @@ function rpcRequest(
   });
 }
 
-function ideRequest(req: IdeRequest): Promise<IdeResponse | null> {
+function ideRequest(req: IdeRequest, timeoutMs = 8_000): Promise<IdeResponse | null> {
   const id = `${requestPrefix}ide-${++ideSeq}`;
   return new Promise((resolve) => {
-    pendingIde.set(id, resolve);
-    transport?.send({ channel: "ide", payload: { ...req, id } });
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       if (pendingIde.delete(id)) resolve(null);
-    }, 8_000);
+    }, timeoutMs);
+    pendingIde.set(id, (res) => {
+      clearTimeout(timer);
+      resolve(res);
+    });
+    transport?.send({ channel: "ide", payload: { ...req, id } });
   });
 }
 
@@ -3226,11 +3229,17 @@ async function startNewSession(): Promise<void> {
 }
 
 async function forkSessionIntoCurrentWorkspace(path: string): Promise<void> {
-  if (!beginSessionTransition()) return;
+  if (!beginSessionTransition(SESSION_SWITCH_TIMEOUT_MS + LOADING_MAX_MS)) return;
   let historyLoaded = false;
   try {
-    const res = await ideRequest({ type: "forkSession", sourcePath: path });
-    if (!res?.ok) return;
+    const res = await ideRequest(
+      { type: "forkSession", sourcePath: path },
+      SESSION_SWITCH_TIMEOUT_MS,
+    );
+    if (!res?.ok) {
+      reportSessionSwitchFailure(res?.error);
+      return;
+    }
     const forkPath = (res.data as { path?: string } | undefined)?.path;
     if (forkPath) historyLoaded = await performSwitchSession(forkPath);
   } finally {
@@ -4519,35 +4528,56 @@ async function changeWorkspace(): Promise<void> {
   // the selected workspace and let pi start its empty session there.
   const currentIsEmpty = !sessionHasMessages && isNewSession(currentSession());
   const choice = currentIsEmpty ? "new" : await askWorkspaceAction(target);
-  if (!choice || !beginSessionTransition()) return;
+  if (!choice || !beginSessionTransition(SESSION_SWITCH_TIMEOUT_MS + LOADING_MAX_MS))
+    return;
+  const epoch = sessionEpoch;
   let historyLoaded = false;
   try {
-    const res = await ideRequest({
-      type: "setWorkspace",
-      path: target,
-      action: choice,
-      ...(choice !== "new" && currentSessionPath
-        ? { sessionPath: currentSessionPath }
-        : {}),
-    });
-    if (!res?.ok) {
-      addSystemBox("error", t("workspaceChangeFailed"));
+    const res = await ideRequest(
+      {
+        type: "setWorkspace",
+        path: target,
+        action: choice,
+        ...(choice !== "new" && currentSessionPath
+          ? { sessionPath: currentSessionPath }
+          : {}),
+      },
+      SESSION_SWITCH_TIMEOUT_MS,
+    );
+    if (!isCurrentSession(epoch)) return;
+    if (!res) {
+      // A late move may have removed the old path. Read back the live session
+      // and workspace instead of retrying a destructive operation.
+      workspacePath = null;
+      historyLoaded = await refreshSessions(true);
+      if (isCurrentSession(epoch)) appendSystemBox("warn", t("workspaceChangeTimeout"));
       return;
     }
-    workspacePath = target;
-    workspaceLabel = target.split(/[\\/]/).pop() ?? "";
-    if (choice !== "new") {
-      const nextPath = (res.data as { sessionPath?: string } | undefined)?.sessionPath;
-      if (!nextPath) return;
-      historyLoaded = await performSwitchSession(nextPath);
-    } else {
-      currentSessionPath = null;
-      refreshSessionNotificationOverride();
-      els.thread.textContent = "";
-      sessionHasMessages = false;
-      await refreshSessions();
-      historyLoaded = true;
+    const data = res.data as { workspace?: string; sessionPath?: string } | undefined;
+    const nextPath = data?.sessionPath;
+    if (!res.ok || (choice !== "new" && !nextPath)) {
+      // The loader is about to close without rendering history or flushing logs.
+      appendSystemBox(
+        "error",
+        [t("workspaceChangeFailed"), res.error].filter(Boolean).join(" "),
+      );
+      return;
     }
+    workspacePath = data?.workspace ?? target;
+    workspaceLabel = workspacePath.split(/[\\/]/).pop() ?? "";
+    if (choice === "fork" && nextPath) {
+      historyLoaded = await performSwitchSession(nextPath);
+      return;
+    }
+    // Move already starts pi with --session on the copy. A second switch_session
+    // would load the whole conversation again and could fail after a valid move.
+    currentSessionPath = nextPath ?? null;
+    renderNativeQueues([], []);
+    if (choice === "move") void persistBrowserSessionUrl();
+    else refreshSessionNotificationOverride();
+    els.thread.textContent = "";
+    sessionHasMessages = false;
+    historyLoaded = await refreshSessions(choice === "move");
   } finally {
     finishSessionTransition(historyLoaded);
   }
@@ -4616,7 +4646,7 @@ function reportSessionSwitchFailure(reason: unknown): void {
       : reason instanceof Error
         ? reason.message
         : t("sessionSwitchUnknownError");
-  addSystemBox("error", tpl(t("sessionSwitchFailed"), { reason: detail }));
+  appendSystemBox("error", tpl(t("sessionSwitchFailed"), { reason: detail }));
 }
 
 async function performSwitchSession(path: string): Promise<boolean> {
@@ -6590,7 +6620,7 @@ function renderStatusSlots(): void {
     slot.className = "stats-slot";
     // terminal ANSI → colors mapped on the theme (textContent no: HTML is needed)
     slot.innerHTML = renderAnsiToHtml(text);
-    slot.title = `${stripAnsi(text)} · ${tpl(t("hideStatusSource"), { source: key })}`;
+    slot.title = `${statusTooltipText(text)} · ${tpl(t("hideStatusSource"), { source: key })}`;
     slot.addEventListener("click", () => {
       void showConfirm(tpl(t("hideStatusConfirm"), { source: key }), text).then((ok) => {
         if (!ok) return;
@@ -6631,7 +6661,7 @@ function updateStatsTitle(): void {
     }
   }
   for (const [key, text] of statusSlots) {
-    if (!hiddenStatusKeys.includes(key)) parts.push(stripAnsi(text));
+    if (!hiddenStatusKeys.includes(key)) parts.push(statusTooltipText(text));
   }
   els.statsBadge.title = parts.join(" · ");
 }
@@ -10799,7 +10829,7 @@ function showConfirm(
       const value = document.createElement("div");
       value.className = "modal-status-value";
       value.innerHTML = renderAnsiToHtml(ansiValue);
-      value.title = stripAnsi(ansiValue);
+      value.title = statusTooltipText(ansiValue);
       copy.appendChild(value);
     }
     const actions = document.createElement("div");

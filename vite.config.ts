@@ -27,6 +27,12 @@ function webIcon(): Plugin {
 export default defineConfig({
   root: "src/web",
   plugins: [webIcon()],
+  // VS Code rewrites the HTML asset URLs, not URLs inside stylesheets.
+  // Resolve fonts relative to the CSS under the webview's resource root.
+  experimental: {
+    renderBuiltUrl: (_file, { hostType }) =>
+      hostType === "css" ? { relative: true } : undefined,
+  },
   build: {
     outDir: "../../dist/web",
     emptyOutDir: true,

@@ -8,6 +8,7 @@ import fs, {
   rmSync,
   utimesSync,
   readFileSync,
+  readdirSync,
   statSync,
   existsSync,
 } from "node:fs";
@@ -314,6 +315,73 @@ test("moveSession: sposta la sessione nel nuovo workspace senza duplicati", () =
     assert.equal(lines[2].type, "message");
     assert.deepEqual(lines[3].data, { notifications: "desktop" });
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("move and fork stream records across chunks without reading the whole JSONL", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-webview-copy-"));
+  const path = join(root, "large.jsonl");
+  const first = header("large", "/old") + "\r\n";
+  const start = '{"type":"message","id":"m","message":{"role":"user","content":"';
+  const padding = "x".repeat(256 * 1024 - Buffer.byteLength(first + start) - 1);
+  const message = `${start}${padding}🎮\u2028text"}}`;
+  // Re-serializing unknown entries would lose significant digits.
+  const unknown = '{"type":"custom", "data":9007199254740993}';
+  const settings = (id: string) =>
+    JSON.stringify({
+      type: "custom",
+      id,
+      customType: "pi-webview-session-settings",
+      data: { notifications: "off", browserToolPermissions: ["script"] },
+    });
+  const records = [settings("a"), message, unknown, settings("b")];
+  writeFileSync(path, first + records.join("\r\n"));
+  const wholeFile = t.mock.method(fs, "readFileSync");
+  syncBuiltinESMExports();
+  try {
+    const fork = forkSession(path, "/fork", root);
+    const move = moveSession(path, "/move", root);
+    assert.equal(wholeFile.mock.calls.filter((c) => c.arguments[0] === path).length, 0);
+    assert.equal(existsSync(path), false);
+    for (const copy of [fork, move]) {
+      const lines = readFileSync(copy.path, "utf8").trimEnd().split("\n");
+      assert.equal(lines.length, 5);
+      assert.equal(lines[2], message);
+      assert.equal(lines[3], unknown);
+      assert.deepEqual(JSON.parse(lines[1]!).data, { notifications: "off" });
+      assert.deepEqual(JSON.parse(lines[4]!).data, { notifications: "off" });
+      assert.equal(JSON.parse(lines[0]!).parentSession, copy === fork ? path : undefined);
+    }
+  } finally {
+    wholeFile.mock.restore();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("move rolls back a failed flush or a concurrent append without losing the source", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-webview-rollback-"));
+  const path = join(root, "source.jsonl");
+  const target = join(root, encodeProjectFolder("/new"));
+  const original = `${header("original", "/old")}\n{"type":"message","id":"m"}\n`;
+  const extra = '{"type":"session_info","name":"Late write"}\n';
+  writeFileSync(path, original);
+  const flush = t.mock.method(fs, "fsyncSync", () => {
+    throw new Error("disk full");
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => moveSession(path, "/new", root), /disk full/);
+    assert.equal(readFileSync(path, "utf8"), original);
+    assert.deepEqual(readdirSync(target), []);
+    flush.mock.mockImplementation(() => appendFileSync(path, extra));
+    assert.throws(() => moveSession(path, "/new", root), /changed during the move/);
+    assert.equal(readFileSync(path, "utf8"), original + extra);
+    assert.deepEqual(readdirSync(target), []);
+  } finally {
+    flush.mock.restore();
+    syncBuiltinESMExports();
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -142,6 +142,20 @@ test("the folder-change dialog moves a session into the new workspace", () => {
   // moving sends the current session and resumes the moved copy
   assert.match(web, /action: choice/);
   assert.match(web, /choice !== "new" && currentSessionPath/);
+  const change = /async function changeWorkspace\(\)[\s\S]*?\n}/.exec(web)?.[0];
+  assert.ok(change);
+  assert.match(
+    change,
+    /ideRequest\([\s\S]*?"setWorkspace"[\s\S]*?SESSION_SWITCH_TIMEOUT_MS/,
+  );
+  assert.match(change, /appendSystemBox\(\s*"error",\s*\[t\("workspaceChangeFailed"\)/);
+  // Only a fork still needs switch_session: move already started pi on the copy.
+  assert.match(
+    change,
+    /choice === "fork" && nextPath\) \{\s*historyLoaded = await performSwitchSession/,
+  );
+  assert.match(change, /await refreshSessions\(choice === "move"\)/);
+  assert.ok(italian.ui.workspaceChangeTimeout && english.ui.workspaceChangeTimeout);
   // the bridge stops pi first, then moves the file and starts on the copy
   assert.match(bridge, /req\.action === "move"/);
   assert.match(bridge, /moveSession\(req\.sessionPath, targetPath\)/);

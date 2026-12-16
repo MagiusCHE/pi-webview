@@ -80,6 +80,7 @@
     "cancel": "Annulla",
     "changeWorkspaceAsk": "Cosa vuoi fare con la sessione attuale?",
     "workspaceChangeFailed": "Impossibile cambiare cartella.",
+    "workspaceChangeTimeout": "Il cambio di cartella non è stato confermato in tempo. Controlla la cartella attiva prima di riprovare.",
     "chatImageLabel": "Immagine {number}",
     "chooseFolder": "Scegli cartella",
     "cliNoFlags": "Nessun flag CLI registrato.",

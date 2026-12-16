@@ -81,6 +81,7 @@
     "cancel": "Cancel",
     "changeWorkspaceAsk": "What should happen to the current session?",
     "workspaceChangeFailed": "Unable to change folder.",
+    "workspaceChangeTimeout": "The folder change was not confirmed in time. Check the active folder before trying again.",
     "chatImageLabel": "Image {number}",
     "chooseFolder": "Choose folder",
     "cliNoFlags": "No CLI flags registered.",

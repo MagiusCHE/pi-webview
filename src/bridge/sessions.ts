@@ -3,11 +3,15 @@
 // (docs/session-format.md of pi). The first record is the header with
 // {type:"session", id, cwd, name?}.
 
+import { constants as bufferConstants } from "node:buffer";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
+  closeSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   statSync,
   mkdirSync,
   writeFileSync,
@@ -18,7 +22,9 @@ import {
 } from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { SessionInfo, CliFlags, SessionSettings } from "../ide/protocol.ts";
+import { compactHistoryEntry } from "../ide/agent-stop.ts";
 import { samePath, isWindowsPath } from "../ide/paths.ts";
+import { createJsonlParser } from "./jsonl.ts";
 
 export function defaultSessionDir(): string {
   return join(homedir(), ".pi", "agent", "sessions");
@@ -57,7 +63,7 @@ export function listSessions(
     for (const f of files) {
       if (!f.endsWith(".jsonl")) continue;
       const path = join(projPath, f);
-      const info = cachedSessionInfo(path);
+      const info = getSessionInfo(path);
       // Filter by workspace using Windows path semantics when appropriate.
       // The cwd header is authoritative when folder-name encoding differs.
       if (
@@ -79,43 +85,46 @@ export function listSessions(
   return out;
 }
 
-// Reads the whole file: name (session_info, last one wins), first user
-// message, message count (ALL message-type entries, like pi) and last
-// activity (max timestamp of message entries, not the file mtime).
-// The session name lives in the `session_info` record (docs/session-format.md,
-// line 298) — the pi UI shows the name or the first message, with count and
-// relative time (dist/modes/interactive/components/session-selector.js).
+// Read launch settings in the same pass, but never send them to the picker.
+interface SessionMetadata {
+  info: SessionInfo;
+  cliFlags?: CliFlags;
+  settings?: SessionSettings;
+  historyPrefix?: { since: string; entries: unknown[] };
+}
 
-// Per-file cache based on mtime: reopening the dropdown does not re-read the
-// huge files (info recomputed only when the file changed).
-const infoCache = new Map<string, { mtime: number; info: SessionInfo }>();
+const infoCache = new Map<string, SessionMetadata>();
 
-function cachedSessionInfo(path: string): SessionInfo {
-  let mtime = 0;
-  let sizeBytes = 0;
+function sessionMetadata(path: string): SessionMetadata {
+  const info: SessionInfo = { path };
+  if (!path) return { info };
   try {
-    const st = statSync(path);
-    mtime = st.mtimeMs;
-    sizeBytes = st.size;
+    const { mtimeMs, size } = statSync(path);
+    const hit = infoCache.get(path);
+    if (hit && hit.info.mtime === mtimeMs && hit.info.sizeBytes === size) return hit;
+    info.mtime = mtimeMs;
+    info.sizeBytes = size;
+    const metadata = readSessionInfo(info);
+    infoCache.set(path, metadata);
+    return metadata;
   } catch {
-    // file not reachable
+    // Keep an already decoded header, but never cache a failed read or use
+    // potentially superseded permissions from an incomplete scan.
+    infoCache.delete(path);
+    return { info };
   }
-  const hit = infoCache.get(path);
-  if (hit && hit.mtime === mtime) return hit.info;
-  const info: SessionInfo = {
-    path,
-    ...readSessionInfo(path),
-    sizeBytes: sizeBytes || undefined,
-    mtime: mtime || undefined,
-  };
-  infoCache.set(path, { mtime, info });
-  return info;
 }
 
 // Updated info of ONE session (to update the name/title at turn end without
 // re-reading all files).
 export function getSessionInfo(path: string): SessionInfo {
-  return cachedSessionInfo(path);
+  return sessionMetadata(path).info;
+}
+
+/** Only use a disk prefix for the session confirmed by Pi's get_state. */
+export function sessionHistoryPrefix(path: string, sessionId: string) {
+  const metadata = sessionMetadata(path);
+  return metadata.info.id === sessionId ? metadata.historyPrefix : undefined;
 }
 
 /** Resolves a public session id without exposing filesystem paths to the UI URL. */
@@ -165,34 +174,46 @@ export function deleteSessionFile(path: string): void {
   infoCache.delete(path);
 }
 
-function readSessionInfo(path: string): {
-  id?: string;
-  cwd?: string;
-  name?: string;
-  model?: { provider: string; id: string };
-  firstMessage?: string;
-  messageCount?: number;
-  lastActivity?: number;
-  lastEventAt?: number;
-  compactionCount?: number;
-} {
-  let content = "";
+// A session can exceed V8's maximum string length. Frame bytes incrementally
+// so only one JSONL record (not the whole conversation) needs to fit in a string.
+function scanSession(
+  path: string,
+  visit: (entry: Record<string, unknown>) => void,
+): void {
+  const parser = createJsonlParser((line) => {
+    if (!line.trim()) return;
+    let entry: unknown;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      return; // Skip malformed records, including a partially written tail.
+    }
+    if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+      visit(entry as Record<string, unknown>);
+    }
+  });
+  const fd = openSync(path, "r");
   try {
-    content = readFileSync(path, "utf-8");
-  } catch {
-    return {};
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const bytes = readSync(fd, buffer, 0, buffer.length, null);
+      if (!bytes) break;
+      parser.push(buffer.subarray(0, bytes));
+    }
+    parser.flush();
+  } finally {
+    closeSync(fd);
   }
-  const info: {
-    id?: string;
-    cwd?: string;
-    name?: string;
-    model?: { provider: string; id: string };
-    firstMessage?: string;
-    messageCount?: number;
-    lastActivity?: number;
-    lastEventAt?: number;
-    compactionCount?: number;
-  } = {};
+}
+
+function readSessionInfo(info: SessionInfo): SessionMetadata {
+  const metadata: SessionMetadata = { info };
+  // Pi serializes get_entries as ONE string, even across compactions. For files
+  // that could exceed that limit, retain only the UI's compact entry graph.
+  const history: unknown[] | undefined =
+    (info.sizeBytes ?? 0) >= bufferConstants.MAX_STRING_LENGTH ? [] : undefined;
+  let cursor: string | undefined;
+  let prefixLength = 0;
   const nodes = new Map<
     string,
     { parentId?: string; model?: { provider: string; id: string } }
@@ -202,14 +223,7 @@ function readSessionInfo(path: string): {
   let compactionCount = 0;
   let lastActivity: number | undefined;
   let lastEventAt: number | undefined;
-  for (const raw of content.split("\n")) {
-    if (!raw.trim()) continue;
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(raw) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
+  scanSession(info.path, (entry) => {
     if (entry.type !== "session" && typeof entry.timestamp === "string") {
       const eventTs = Date.parse(entry.timestamp);
       if (Number.isFinite(eventTs)) lastEventAt = eventTs;
@@ -222,6 +236,12 @@ function readSessionInfo(path: string): {
     } else if (entry.type === "session_info" && typeof entry.name === "string") {
       // last name wins (including a possible clear)
       info.name = entry.name;
+    } else if (entry.type === "custom") {
+      if (entry.customType === CLI_FLAGS_CUSTOM_TYPE) {
+        metadata.cliFlags = entry.data as CliFlags;
+      } else if (entry.customType === SESSION_SETTINGS_CUSTOM_TYPE) {
+        metadata.settings = entry.data as SessionSettings;
+      }
     } else if (entry.type === "message") {
       count++;
       const ts = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : NaN;
@@ -237,6 +257,15 @@ function readSessionInfo(path: string): {
 
     const id = typeof entry.id === "string" ? entry.id : undefined;
     if (entry.type !== "session" && id) {
+      if (history) {
+        history.push(compactHistoryEntry(entry));
+        // Anchor to a Pi-owned entry: trailing settings or renames may have
+        // been appended by the host and be unknown to the running process.
+        if (entry.type === "message" || entry.type === "compaction") {
+          cursor = id;
+          prefixLength = history.length;
+        }
+      }
       const parentId = typeof entry.parentId === "string" ? entry.parentId : undefined;
       let model: { provider: string; id: string } | undefined;
       if (
@@ -259,10 +288,15 @@ function readSessionInfo(path: string): {
       nodes.set(id, { ...(parentId ? { parentId } : {}), ...(model ? { model } : {}) });
       leafId = id;
     }
+  });
+  if (history && cursor) {
+    history.length = prefixLength;
+    metadata.historyPrefix = { since: cursor, entries: history };
   }
   for (let id = leafId; id;) {
     const node = nodes.get(id);
     if (!node) break;
+    nodes.delete(id); // Stop on a cyclic parent chain in a damaged session.
     if (node.model) {
       info.model = node.model;
       break;
@@ -273,14 +307,14 @@ function readSessionInfo(path: string): {
   if (lastActivity !== undefined) info.lastActivity = lastActivity;
   if (lastEventAt !== undefined) info.lastEventAt = lastEventAt;
   info.compactionCount = compactionCount;
-  return info;
+  return metadata;
 }
 
 /** Returns the model saved on the session's active branch, if any. */
 export function readSessionModel(
   path: string,
 ): { provider: string; id: string } | undefined {
-  return cachedSessionInfo(path).model;
+  return getSessionInfo(path).model;
 }
 
 /** Forces pi to honor the saved model instead of silently using a default. */
@@ -440,30 +474,6 @@ export function encodeProjectFolder(path: string): string {
 const CLI_FLAGS_CUSTOM_TYPE = "pi-webview-cli-flags";
 const SESSION_SETTINGS_CUSTOM_TYPE = "pi-webview-session-settings";
 
-/** reads the LAST custom entry of the given type (undefined = never set) */
-function readSessionCustomEntry<T>(path: string, customType: string): T | undefined {
-  if (!existsSync(path)) return undefined;
-  try {
-    const content = readFileSync(path, "utf-8");
-    let data: T | undefined;
-    for (const raw of content.split("\n")) {
-      if (!raw.trim()) continue;
-      let e: { type?: string; customType?: string; data?: unknown };
-      try {
-        e = JSON.parse(raw) as typeof e;
-      } catch {
-        continue;
-      }
-      if (e.type === "custom" && e.customType === customType) {
-        data = e.data as T;
-      }
-    }
-    return data;
-  } catch {
-    return undefined;
-  }
-}
-
 /** appends a custom entry (parentId = id of the last entry, like pi does
  *  with appendCustomEntry) */
 function appendSessionCustomEntry(path: string, customType: string, data: unknown): void {
@@ -492,6 +502,7 @@ function appendSessionCustomEntry(path: string, customType: string, data: unknow
       timestamp: new Date().toISOString(),
     };
     appendFileSync(path, JSON.stringify(entry) + "\n");
+    infoCache.delete(path);
   } catch {
     // best effort: never break Apply because of a failed write
   }
@@ -499,7 +510,7 @@ function appendSessionCustomEntry(path: string, customType: string, data: unknow
 
 /** reads the session's active CLI flags (the last custom entry wins) */
 export function readSessionCliFlags(path: string): CliFlags {
-  return readSessionCustomEntry<CliFlags>(path, CLI_FLAGS_CUSTOM_TYPE) ?? {};
+  return structuredClone(sessionMetadata(path).cliFlags ?? {});
 }
 
 /** writes the session's active CLI flags (append of a custom entry) */
@@ -512,9 +523,7 @@ export function writeSessionCliFlags(path: string, flags: CliFlags): void {
 /** Per-session overrides are saved INSIDE the session file so deleting the
  *  session also deletes its browser grants and notification override. */
 export function readSessionSettings(path: string): SessionSettings {
-  return (
-    readSessionCustomEntry<SessionSettings>(path, SESSION_SETTINGS_CUSTOM_TYPE) ?? {}
-  );
+  return structuredClone(sessionMetadata(path).settings ?? {});
 }
 
 /** replaces the session's settings (full replace: last entry wins; an empty

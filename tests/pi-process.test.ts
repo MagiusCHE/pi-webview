@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import childProcess, { type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { resolve, join } from "node:path";
 import { PassThrough } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { PiProcess } from "../src/bridge/pi-process.ts";
-import { compactHistoryResponse } from "../src/ide/agent-stop.ts";
+import { compactHistoryResponse, withAgentStopEntries } from "../src/ide/agent-stop.ts";
 import type { RpcEvent } from "../src/ide/protocol.ts";
 
 function harness(context: TestContext, args: string[] = []) {
@@ -55,7 +55,7 @@ function harness(context: TestContext, args: string[] = []) {
     Object.defineProperty(process, "platform", platform);
     rmSync(root, { recursive: true, force: true });
   });
-  return { pi, children, invocations, script, events, exits };
+  return { pi, children, invocations, script, events, exits, root };
 }
 
 // The launcher resolves a Windows `pi.cmd` shim to Node plus the real CLI entry.
@@ -138,6 +138,78 @@ test("large chunked histories preserve RPC IDs and subsequent responses", (conte
   const compact = compactHistoryResponse(history);
   assert.ok(JSON.stringify(compact).length < 500);
   assert.equal(compact.id, response.id);
+});
+
+test("oversized histories combine a compact disk prefix with Pi's live branch and tail", (t) => {
+  const h = harness(t);
+  h.pi.start();
+  const child = h.children[0]!;
+  const path = join(h.root, "large.jsonl");
+  const user = { role: "user", timestamp: 1000, content: "not needed in metadata" };
+  const stop = {
+    type: "custom",
+    customType: "pi-webview-agent-stop",
+    data: { version: 1 },
+    id: "stop",
+    parentId: "u",
+    timestamp: new Date(2000).toISOString(),
+  };
+  const entries = [
+    { type: "message", id: "u", parentId: null, message: user },
+    stop,
+    { type: "message", id: "other", parentId: "u", message: { ...user, timestamp: 3 } },
+  ];
+  writeFileSync(
+    path,
+    [
+      { type: "session", id: "s" },
+      ...entries,
+      { type: "session_info", id: "host-only", parentId: "other", name: "Renamed" },
+    ]
+      .map((entry) => JSON.stringify(entry))
+      .join("\n"),
+  );
+  // Exercise the large-file path without writing hundreds of MB per test run.
+  const stat = fs.statSync(path);
+  stat.size = 1024 ** 3;
+  const statMock = t.mock.method(fs, "statSync", () => stat);
+  syncBuiltinESMExports();
+  const respond = (command: string, id: string, data: unknown) => {
+    const event = { type: "response", command, id, success: true, data };
+    child.stdout.write(JSON.stringify(event) + "\n");
+  };
+  const send = (payload: Record<string, unknown>) => {
+    h.pi.send(payload);
+    return JSON.parse(child.stdin.read().toString());
+  };
+  try {
+    const full = { type: "get_entries", id: "full" };
+    respond("get_state", "state", { sessionFile: path, sessionId: "s" });
+    assert.deepEqual(send(full), { ...full, since: "other" });
+    const partial = { type: "get_entries", id: "partial", since: "u" };
+    assert.deepEqual(send(partial), partial);
+    respond("get_entries", "partial", { leafId: "stop", entries: [stop] });
+    assert.deepEqual(h.events.at(-1)?.data, { leafId: "stop", entries: [stop] });
+
+    const live = { type: "custom", id: "live", parentId: "stop" };
+    respond("get_entries", "full", { leafId: "live", entries: [live] });
+    const result = h.events.at(-1) as RpcEvent;
+    assert.doesNotMatch(JSON.stringify(result), /not needed|host-only/);
+    const expected = { leafId: "live", entries: [...entries, live] };
+    assert.deepEqual(
+      compactHistoryResponse(result),
+      compactHistoryResponse({ ...result, data: expected }),
+    );
+    assert.deepEqual(withAgentStopEntries([user], result.data), [
+      user,
+      { role: "agentStop", timestamp: 2000 },
+    ]);
+    respond("get_state", "switch", { sessionFile: path, sessionId: "different" });
+    assert.deepEqual(send(full), full);
+  } finally {
+    statMock.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("disposing during reload cancels a pending crash restart", (context) => {

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import {
+import fs, {
+  appendFileSync,
   mkdtempSync,
   mkdirSync,
   writeFileSync,
@@ -10,6 +11,7 @@ import {
   statSync,
   existsSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -24,6 +26,7 @@ import {
   sessionPathForId,
   renameSessionFile,
   deleteSessionFile,
+  readSessionCliFlags,
   readSessionSettings,
   writeSessionSettings,
 } from "../src/bridge/sessions.ts";
@@ -41,6 +44,76 @@ test("sessionPathForId resolves an exact public id to its private path", () => {
 
     assert.equal(sessionPathForId("session-uuid", root), path);
     assert.equal(sessionPathForId("missing", root), undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("large JSONL sessions keep their workspace, id and launch metadata without whole-file reads", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-webview-large-"));
+  const cwd = "/work/project-with-dashes";
+  const project = join(root, encodeProjectFolder(cwd));
+  mkdirSync(project);
+  const path = join(project, "session.jsonl");
+  // Put the first byte of a multibyte character immediately before a chunk
+  // boundary. The last entry has no newline and must not be repaired on read.
+  const start = `${header("large-id", cwd)}\r\n{"type":"message","id":"u","padding":"`;
+  const middle = '","message":{"role":"user","content":"';
+  const padding = "x".repeat(1024 * 1024 - Buffer.byteLength(start + middle) - 1);
+  const content = [
+    `${start}${padding}${middle}🎮 first\u2028line"}}`,
+    "{malformed",
+    "",
+    '{"type":"custom","customType":"pi-webview-cli-flags","data":{"preset":"old"}}',
+    '{"type":"message","id":"a","parentId":"u","timestamp":"2026-07-01T10:00:00Z","message":{"role":"assistant","provider":"p","model":"m"}}',
+    '{"type":"compaction","id":"c","parentId":"a"}',
+    '{"type":"custom","customType":"pi-webview-cli-flags","data":{"preset":"new"}}',
+    '{"type":"custom","customType":"pi-webview-session-settings","data":{"notifications":"off"}}',
+    '{"type":"session_info","id":"n","parentId":"c","name":"Tail","timestamp":"2026-07-01T11:00:00Z"}',
+  ].join("\r\n");
+  writeFileSync(path, content);
+  // Enforce the same constraint as a file beyond V8's string limit without
+  // needing a half-gigabyte fixture in the test suite.
+  const wholeFile = t.mock.method(fs, "readFileSync");
+  syncBuiltinESMExports();
+  try {
+    const sessions = listSessions(root, cwd);
+    assert.equal(sessions.length, 1);
+    const info = sessions[0]!;
+    assert.equal(info.id, "large-id");
+    assert.equal(info.cwd, cwd);
+    assert.equal(info.firstMessage, "🎮 first\u2028line");
+    assert.equal(info.name, "Tail");
+    assert.equal(info.messageCount, 2);
+    assert.equal(info.compactionCount, 1);
+    assert.equal(info.lastActivity, Date.parse("2026-07-01T10:00:00Z"));
+    assert.equal(info.lastEventAt, Date.parse("2026-07-01T11:00:00Z"));
+    assert.equal(info.sizeBytes, Buffer.byteLength(content));
+    assert.equal(sessionPathForId("large-id", root), path);
+    assert.deepEqual(sessionModelArgs(path), ["--provider", "p", "--model", "m"]);
+    assert.deepEqual(readSessionCliFlags(path), { preset: "new" });
+    assert.deepEqual(readSessionSettings(path), { notifications: "off" });
+    assert.doesNotMatch(JSON.stringify(info), /preset|notifications/);
+    assert.equal(wholeFile.mock.calls.filter((c) => c.arguments[0] === path).length, 0);
+    assert.equal(readFileSync(path, "utf8"), content);
+  } finally {
+    wholeFile.mock.restore();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("metadata cache detects appends even with an unchanged modification time", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-webview-cache-"));
+  try {
+    const path = join(root, "session.jsonl");
+    const stamp = new Date("2026-07-01T12:00:00Z");
+    writeFileSync(path, `${header("append-id", "/work/example")}\n`);
+    utimesSync(path, stamp, stamp);
+    assert.equal(getSessionInfo(path).messageCount, undefined);
+    appendFileSync(path, '{"type":"message","id":"u","message":{"role":"user"}}\n');
+    utimesSync(path, stamp, stamp);
+    assert.equal(getSessionInfo(path).messageCount, 1);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

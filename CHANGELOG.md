@@ -4,6 +4,10 @@ pi-webview release notes are maintained in English. When a release is prepared, 
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-16
+
+- Fixed very large sessions disappearing from workspace lists or failing to open by ID. The standalone bridge and VS Code companion now read session metadata incrementally and preserve stop markers without asking Pi to serialize the entire session file in one response.
+
 ## [0.10.0] - 2026-12-14
 
 - Remote browser and Chrome Side Panel sessions now show a blue connection dot and keep running when the client disconnects. Reconnecting restores missed messages and ongoing work. Disconnected sessions expire after 60 idle minutes, never during an active run.

@@ -8,6 +8,7 @@ import type { Readable, Writable } from "node:stream";
 import { createJsonlParser, writeJsonl } from "./jsonl.ts";
 import { isModelConfigError } from "./pi-config-errors.ts";
 import { resolveDirectNode } from "./spawn.ts";
+import { sessionHistoryPrefix } from "./sessions.ts";
 
 export interface PiProcessOptions {
   env?: NodeJS.ProcessEnv;
@@ -42,6 +43,8 @@ export class PiProcess {
   private restarts = 0;
   private sending = false;
   private queue: unknown[] = [];
+  private historySession?: { path: string; id: string };
+  private historyPrefixes = new Map<string, unknown[]>();
   private stabilityTimer: ReturnType<typeof setTimeout> | null = null;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private spawnError = false; // spawn failed: the following 'exit' event must be ignored
@@ -74,6 +77,8 @@ export class PiProcess {
     if (this.stopping || this.child) return;
     this.restartTimer = null;
     this.spawnError = false;
+    this.historySession = undefined;
+    this.historyPrefixes.clear();
     const args = ["--mode", "rpc", ...(this.opts.args ?? [])];
     // Windows: spawning the .cmd shim through `cmd /c` with piped stdio
     // kills pi's RPC stdin (boot ok, no requests ever read, verified 0.84.3)
@@ -131,7 +136,9 @@ export class PiProcess {
         this.cb.log?.(`riga non JSON da pi, ignorata: ${line.slice(0, 120)}`);
         return;
       }
-      this.cb.onEvent(payload as Record<string, unknown>);
+      const event = payload as Record<string, unknown>;
+      if (event.type === "response") this.handleHistoryResponse(event);
+      this.cb.onEvent(event);
     });
     child.stdout.on("data", (chunk: Buffer) => parser.push(chunk));
     child.stdout.on("end", () => parser.flush());
@@ -233,7 +240,41 @@ export class PiProcess {
     });
   }
 
-  send(obj: unknown): void {
+  // Pi remains authoritative for the active leaf, unsaved entries and all
+  // get_messages content. Only the immutable prefix of get_entries is local.
+  private handleHistoryResponse(event: Record<string, unknown>): void {
+    const data = event.data as Record<string, unknown> | undefined;
+    if (event.command === "get_state" && event.success) {
+      this.historySession =
+        typeof data?.sessionFile === "string" && typeof data.sessionId === "string"
+          ? { path: data.sessionFile, id: data.sessionId }
+          : undefined;
+    } else if (event.command === "get_entries" && typeof event.id === "string") {
+      const prefix = this.historyPrefixes.get(event.id);
+      if (!prefix) return;
+      this.historyPrefixes.delete(event.id);
+      if (event.success && Array.isArray(data?.entries)) {
+        data.entries = prefix.concat(data.entries);
+      }
+    }
+  }
+
+  send(obj: Record<string, unknown>): void {
+    if (obj.type === "switch_session" || obj.type === "new_session") {
+      this.historySession = undefined;
+    } else if (
+      obj.type === "get_entries" &&
+      obj.since === undefined &&
+      typeof obj.id === "string" &&
+      this.historySession
+    ) {
+      const { path, id } = this.historySession;
+      const prefix = sessionHistoryPrefix(path, id);
+      if (prefix) {
+        this.historyPrefixes.set(obj.id, prefix.entries);
+        obj = { ...obj, since: prefix.since };
+      }
+    }
     this.queue.push(obj);
     this.pump();
   }

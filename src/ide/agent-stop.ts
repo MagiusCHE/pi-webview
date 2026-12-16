@@ -88,6 +88,29 @@ function messageIdentity(value: unknown): unknown {
   };
 }
 
+/** Same projection for entries read incrementally from disk and live RPC entries. */
+export function compactHistoryEntry(value: unknown): unknown {
+  const entry = record(value);
+  if (!entry) return null;
+  return {
+    id: entry.id,
+    parentId: entry.parentId,
+    type: entry.type,
+    timestamp: entry.timestamp,
+    ...(entry.type === "message" ? { message: messageIdentity(entry.message) } : {}),
+    ...(entry.type === "custom" || entry.type === "custom_message"
+      ? { customType: entry.customType }
+      : {}),
+    ...(isAgentStopEntry(entry) ? { data: AGENT_STOP_ENTRY_DATA } : {}),
+    ...(entry.type === "compaction"
+      ? {
+          firstKeptEntryId: entry.firstKeptEntryId,
+          systemMessage: messageIdentity(entry.systemMessage),
+        }
+      : {}),
+  };
+}
+
 /**
  * The UI reads get_entries only to place stop markers in get_messages history.
  * Keep the entry graph and message identities, not a second copy of every tool
@@ -103,29 +126,7 @@ export function compactHistoryResponse(event: RpcEvent): RpcEvent {
     ...event,
     data: {
       ...data,
-      entries: data.entries.map((value) => {
-        const entry = record(value);
-        if (!entry) return null;
-        return {
-          id: entry.id,
-          parentId: entry.parentId,
-          type: entry.type,
-          timestamp: entry.timestamp,
-          ...(entry.type === "message"
-            ? { message: messageIdentity(entry.message) }
-            : {}),
-          ...(entry.type === "custom" || entry.type === "custom_message"
-            ? { customType: entry.customType }
-            : {}),
-          ...(isAgentStopEntry(entry) ? { data: AGENT_STOP_ENTRY_DATA } : {}),
-          ...(entry.type === "compaction"
-            ? {
-                firstKeptEntryId: entry.firstKeptEntryId,
-                systemMessage: messageIdentity(entry.systemMessage),
-              }
-            : {}),
-        };
-      }),
+      entries: data.entries.map(compactHistoryEntry),
     },
   };
 }

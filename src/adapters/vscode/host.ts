@@ -267,19 +267,13 @@ export abstract class PiWebviewHost {
       : { ...this.activeCliFlags };
   }
 
-  private stageCliFlags(next: CliFlags, requestedPath?: string): string | undefined {
-    const sessionPath = requestedPath ?? this.currentSessionPath;
+  private stageCliFlags(next: CliFlags, requestedPath?: string): void {
+    const path = requestedPath ?? this.currentSessionPath;
+    const saved = path && writeSessionCliFlags(path, next);
     this.activeCliFlags = { ...next };
-    if (sessionPath) {
-      writeSessionCliFlags(sessionPath, next);
-      this.currentSessionPath = sessionPath;
-      this.cliFlagsNeedSessionPersistence = false;
-    } else {
-      this.currentSessionPath = undefined;
-      this.cliFlagsNeedSessionPersistence = Object.keys(next).length > 0;
-      this.cb.onSessionChange("");
-    }
-    return sessionPath;
+    this.currentSessionPath = saved ? path : undefined;
+    this.cliFlagsNeedSessionPersistence = !saved && Object.keys(next).length > 0;
+    if (!saved) this.cb.onSessionChange("");
   }
 
   /** EFFECTIVE notifications mode for the CURRENT session: the per-session
@@ -638,14 +632,20 @@ export abstract class PiWebviewHost {
         this.respond(req.id, true, this.config.get());
         return;
       case "storeSession":
-        if (this.cliFlagsNeedSessionPersistence) {
-          writeSessionCliFlags(req.path, this.activeCliFlags);
-          this.cliFlagsNeedSessionPersistence = false;
-        }
         this.cb.onSessionChange(req.path);
-        // track the current session: needed for restart (Apply CLI flags)
+        // Track the current session even if deferred persistence fails.
         this.currentSessionPath = req.path;
-        this.respond(req.id, true);
+        try {
+          if (this.cliFlagsNeedSessionPersistence) {
+            this.cliFlagsNeedSessionPersistence = !writeSessionCliFlags(
+              req.path,
+              this.activeCliFlags,
+            );
+          }
+          this.respond(req.id, true);
+        } catch (error) {
+          this.respond(req.id, false, String(error));
+        }
         return;
       case "openNewChat":
         this.cb.onNewChat();
@@ -741,10 +741,11 @@ export abstract class PiWebviewHost {
         );
         return;
       }
-      case "applySettings": {
+      case "applySettings":
+      case "setCliFlags": {
         const ws = this.workspace();
         const trusted = ws ? this.trustRuntime().isTrusted() : undefined;
-        if (req.settings.length > 0) {
+        if (req.type === "applySettings" && req.settings.length > 0) {
           const result = setPiSettingsFile(req.settings, {
             workspace: ws,
             workspaceTrusted: trusted,
@@ -754,9 +755,19 @@ export abstract class PiWebviewHost {
             return;
           }
         }
-        if (req.flags !== undefined) this.stageCliFlags(req.flags, req.sessionPath);
-        this.respond(req.id, true, { needsRestart: true });
-        this.restartPi(req.flags ?? this.activeCliFlags);
+        const next = req.flags ?? this.activeCliFlags;
+        try {
+          if (req.flags !== undefined) this.stageCliFlags(next, req.sessionPath);
+        } catch (error) {
+          this.respond(req.id, false, String(error));
+          return;
+        }
+        this.respond(
+          req.id,
+          true,
+          req.type === "applySettings" ? { needsRestart: true } : { flags: next },
+        );
+        this.restartPi(next);
         return;
       }
       case "setSetting":
@@ -808,16 +819,6 @@ export abstract class PiWebviewHost {
             values: this.cliFlagValues(sessionPath),
           }),
         );
-        return;
-      }
-      case "setCliFlags": {
-        // Apply must also work before a new session has a JSONL file. Keep the
-        // process flags in memory, restart with them immediately, and persist
-        // them later when storeSession reports the materialized path.
-        const next: CliFlags = req.flags ?? {};
-        this.stageCliFlags(next, req.sessionPath);
-        this.respond(req.id, true, { flags: next });
-        this.restartPi(next);
         return;
       }
       case "getSessionSettings":

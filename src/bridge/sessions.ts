@@ -8,10 +8,11 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   closeSync,
+  constants as fsConstants,
+  fstatSync,
   fsyncSync,
   openSync,
   readdirSync,
-  readFileSync,
   readSync,
   renameSync,
   statSync,
@@ -143,29 +144,16 @@ export function sessionPathForId(
 export function renameSessionFile(path: string, name: string): void {
   const sanitized = name.replace(/[\r\n]+/g, " ").trim();
   if (!sanitized) throw new Error("empty session name");
-  if (!path.endsWith(".jsonl") || !existsSync(path)) {
+  if (
+    !path.endsWith(".jsonl") ||
+    !appendSessionEntry(path, {
+      type: "session_info",
+      id: randomUUID(),
+      name: sanitized,
+    })
+  ) {
     throw new Error("session not found");
   }
-  let parentId: string | undefined;
-  for (const raw of readFileSync(path, "utf8").trimEnd().split("\n").reverse()) {
-    if (!raw.trim()) continue;
-    try {
-      const previous = JSON.parse(raw) as { id?: unknown };
-      if (typeof previous.id === "string") parentId = previous.id;
-    } catch {
-      // Keep looking past malformed trailing lines.
-    }
-    if (parentId) break;
-  }
-  const entry = {
-    type: "session_info",
-    id: randomUUID(),
-    ...(parentId ? { parentId } : {}),
-    timestamp: new Date().toISOString(),
-    name: sanitized,
-  };
-  appendFileSync(path, JSON.stringify(entry) + "\n");
-  infoCache.delete(path); // the cache re-reads on next access
 }
 
 // Deletes the session file and invalidates the cache.
@@ -483,38 +471,81 @@ export function encodeProjectFolder(path: string): string {
 const CLI_FLAGS_CUSTOM_TYPE = "pi-webview-cli-flags";
 const SESSION_SETTINGS_CUSTOM_TYPE = "pi-webview-session-settings";
 
-/** appends a custom entry (parentId = id of the last entry, like pi does
- *  with appendCustomEntry) */
-function appendSessionCustomEntry(path: string, customType: string, data: unknown): void {
-  if (!existsSync(path)) return;
-  try {
-    // parentId = id of the last entry (the current leaf), like pi does with
-    // appendCustomEntry (parentId: leafId)
-    let parentId: string | undefined;
-    const lines = readFileSync(path, "utf-8").trimEnd().split("\n");
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const t = (lines[i] ?? "").trim();
-      if (!t) continue;
-      try {
-        parentId = (JSON.parse(t) as { id?: string }).id;
-      } catch {
-        // unparseable line: keep walking up
-      }
-      break;
+// Find the current leaf from the tail. Byte framing keeps UTF-8 characters
+// intact across blocks and avoids reading the preceding conversation.
+function sessionTail(fd: number, size: number) {
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  const fragments: Buffer[] = [];
+  let needsNewline = false;
+
+  const entryId = (first: Buffer) => {
+    const line = fragments.length
+      ? Buffer.concat([first, ...fragments.reverse()])
+      : first;
+    fragments.length = 0;
+    const entry = parseSessionLine(line.toString("utf8"));
+    return entry?.type !== "session" && typeof entry?.id === "string"
+      ? entry.id
+      : undefined;
+  };
+
+  for (let end = size; end > 0;) {
+    const length = Math.min(end, buffer.length);
+    const start = end - length;
+    for (let offset = 0; offset < length;) {
+      const bytes = readSync(fd, buffer, offset, length - offset, start + offset);
+      if (!bytes) throw new Error("SESSION_TAIL_CHANGED");
+      offset += bytes;
     }
-    const entry = {
-      type: "custom",
-      customType,
-      data,
-      id: randomUUID().slice(0, 8),
+    if (end === size) needsNewline = buffer[length - 1] !== 10;
+    const block = buffer.subarray(0, length);
+    let lineEnd = length;
+    for (let newline = block.lastIndexOf(10); newline >= 0;) {
+      const parentId = entryId(block.subarray(newline + 1, lineEnd));
+      if (parentId) return { parentId, needsNewline };
+      lineEnd = newline;
+      newline = newline > 0 ? block.lastIndexOf(10, newline - 1) : -1;
+    }
+    if (lineEnd > 0) fragments.push(Buffer.from(block.subarray(0, lineEnd)));
+    end = start;
+  }
+  return { parentId: entryId(Buffer.alloc(0)), needsNewline };
+}
+
+/** Appends to an existing session without materializing a new/empty one. */
+function appendSessionEntry(path: string, entry: Record<string, unknown>): boolean {
+  if (!path) return false;
+  let fd: number;
+  try {
+    fd = openSync(path, fsConstants.O_RDWR | fsConstants.O_APPEND);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+  try {
+    const size = fstatSync(fd).size;
+    const { parentId, needsNewline } = sessionTail(fd, size);
+    if (fstatSync(fd).size !== size) throw new Error("SESSION_TAIL_CHANGED");
+    const record = {
+      ...entry,
       ...(parentId ? { parentId } : {}),
       timestamp: new Date().toISOString(),
     };
-    appendFileSync(path, JSON.stringify(entry) + "\n");
+    appendFileSync(fd, (needsNewline ? "\n" : "") + JSON.stringify(record) + "\n");
+    return true;
+  } finally {
     infoCache.delete(path);
-  } catch {
-    // best effort: never break Apply because of a failed write
+    closeSync(fd);
   }
+}
+
+function appendSessionCustomEntry(path: string, customType: string, data: unknown) {
+  return appendSessionEntry(path, {
+    type: "custom",
+    customType,
+    data,
+    id: randomUUID().slice(0, 8),
+  });
 }
 
 /** reads the session's active CLI flags (the last custom entry wins) */
@@ -522,9 +553,9 @@ export function readSessionCliFlags(path: string): CliFlags {
   return structuredClone(sessionMetadata(path).cliFlags ?? {});
 }
 
-/** writes the session's active CLI flags (append of a custom entry) */
-export function writeSessionCliFlags(path: string, flags: CliFlags): void {
-  appendSessionCustomEntry(path, CLI_FLAGS_CUSTOM_TYPE, flags);
+/** Returns false only if the session file does not exist yet. */
+export function writeSessionCliFlags(path: string, flags: CliFlags): boolean {
+  return appendSessionCustomEntry(path, CLI_FLAGS_CUSTOM_TYPE, flags);
 }
 
 // --- per-session webview settings (notifications override) -------------------
@@ -538,5 +569,9 @@ export function readSessionSettings(path: string): SessionSettings {
 /** replaces the session's settings (full replace: last entry wins; an empty
  *  object removes every override → back to the defaults) */
 export function writeSessionSettings(path: string, settings: SessionSettings): void {
-  appendSessionCustomEntry(path, SESSION_SETTINGS_CUSTOM_TYPE, settings);
+  try {
+    appendSessionCustomEntry(path, SESSION_SETTINGS_CUSTOM_TYPE, settings);
+  } catch {
+    // Per-session UI preferences remain best effort.
+  }
 }

@@ -210,9 +210,32 @@ public sealed class SessionStoreTests : IDisposable
         store.WriteSessionCliFlags(path, flags1);
         store.WriteSessionCliFlags(path, flags2);
         var read = store.ReadSessionCliFlags(path);
-        Assert.Equal(2, read.Count);
-        Assert.True(read["sessionControl"].GetBoolean());
+        Assert.Single(read);
         Assert.Equal("fast", read["preset"].GetString());
+        Assert.True(store.WriteSessionCliFlags(path, new Dictionary<string, JsonElement>()));
+        Assert.Empty(store.ReadSessionCliFlags(path));
+    }
+
+    [Fact]
+    public void CliFlags_AppendsAfterMultiblockTailWithoutBreakingBranch()
+    {
+        var store = new SessionStore();
+        var path = WriteSession(@"C:\proj", "large-tail.jsonl");
+        var suffix = "\",\"type\":\"model_change\",\"provider\":\"p\",\"modelId\":\"m\"}\r\n\r\n{\"type\":";
+        var start = "🎮\",\"padding\":\"";
+        var size = 64 * 1024 + 1 - System.Text.Encoding.UTF8.GetByteCount(start + suffix);
+        var tail = "{\"id\":\"model-" + start + new string('x', size) + suffix;
+        File.AppendAllText(path, tail);
+        using var doc = JsonDocument.Parse("{\"session-control\":true}");
+        var flags = new Dictionary<string, JsonElement> { ["session-control"] = doc.RootElement.GetProperty("session-control") };
+
+        Assert.True(store.WriteSessionCliFlags(path, flags));
+        var content = File.ReadAllText(path);
+        Assert.Contains(tail + "\n", content);
+        using var last = JsonDocument.Parse(content.Split('\n').Last(line => line.Length > 0));
+        Assert.Equal("model-🎮", last.RootElement.GetProperty("parentId").GetString());
+        Assert.Equal("m", store.GetSessionInfo(path).Model?.Id);
+        Assert.True(store.ReadSessionCliFlags(path)["session-control"].GetBoolean());
     }
 
     [Fact]
@@ -240,7 +263,10 @@ public sealed class SessionStoreTests : IDisposable
     public void CliFlags_su_file_inesistente_restituisce_vuoto()
     {
         var store = new SessionStore();
-        Assert.Empty(store.ReadSessionCliFlags(Path.Combine(_dir, "no.jsonl")));
+        var path = Path.Combine(_dir, "no.jsonl");
+        Assert.False(store.WriteSessionCliFlags(path, new Dictionary<string, JsonElement>()));
+        Assert.False(File.Exists(path));
+        Assert.Empty(store.ReadSessionCliFlags(path));
     }
 
     [Fact]

@@ -335,33 +335,24 @@ public sealed class PiWebviewHost : Microsoft.VisualStudio.Threading.IAsyncDispo
 
     public void StoreSession(string path)
     {
-        if (_cliFlagsNeedSessionPersistence)
-        {
-            _sessions.WriteSessionCliFlags(path, _activeCliFlags);
-            _cliFlagsNeedSessionPersistence = false;
-        }
         _currentSessionPath = path;
         _cb.OnSessionChange(path);
+        if (_cliFlagsNeedSessionPersistence)
+        {
+            _cliFlagsNeedSessionPersistence = !_sessions.WriteSessionCliFlags(path, _activeCliFlags);
+        }
     }
 
-    public async Task ApplyCliFlagsAsync(string? requestedPath, Dictionary<string, JsonElement> flags)
+    public CliFlags StageCliFlags(string? requestedPath, Dictionary<string, JsonElement> flags)
     {
         var path = requestedPath ?? _currentSessionPath;
         var next = CloneCliFlags(flags);
+        var saved = path is not null && _sessions.WriteSessionCliFlags(path, next);
         _activeCliFlags = next;
-        if (path is not null)
-        {
-            _sessions.WriteSessionCliFlags(path, next);
-            _currentSessionPath = path;
-            _cliFlagsNeedSessionPersistence = false;
-        }
-        else
-        {
-            _currentSessionPath = null;
-            _cliFlagsNeedSessionPersistence = next.Count > 0;
-            _cb.OnSessionChange("");
-        }
-        await RestartPiAsync(next).ConfigureAwait(false);
+        _currentSessionPath = saved ? path : null;
+        _cliFlagsNeedSessionPersistence = !saved && next.Count > 0;
+        if (!saved) _cb.OnSessionChange("");
+        return next;
     }
 
     private static IEnumerable<string> CliFlagArgs(CliFlags flags)

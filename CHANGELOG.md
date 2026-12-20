@@ -4,6 +4,10 @@ pi-webview release notes are maintained in English. When a release is prepared, 
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-20
+
+- Fixed applying per-session launch flags such as `--session-control` on very large sessions. Saving flags now reads only the needed records at the end of the session, and the settings dialog reports write failures instead of claiming the changes were saved.
+
 ## [0.10.2] - 2026-12-16
 
 - Fixed moving and forking very large sessions between workspaces. Moves now open the copied session directly and show any copy error in the chat.

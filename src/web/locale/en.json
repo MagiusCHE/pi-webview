@@ -233,6 +233,8 @@
     "settings": "Settings",
     "settingsApplyHint": "Pending changes.",
     "settingsApplying": "Applying changes…",
+    "settingsSessionChanged": "The session changed while saving launch flags. Wait for writes to finish, then try again.",
+    "settingsApplyTimeout": "Pi Webview did not confirm the changes in time. Check the current values before trying again.",
     "settingsApplyRestartWarn": "The ongoing work will be interrupted to apply all changes and restart the interface or session. Continue?",
     "settingsNotificationsDefault": "New sessions",
     "settingsNotificationsGroup": "Notifications",

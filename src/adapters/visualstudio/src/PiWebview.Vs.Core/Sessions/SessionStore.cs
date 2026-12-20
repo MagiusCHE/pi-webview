@@ -3,6 +3,7 @@
 // %USERPROFILE%\.pi\agent\sessions\--<workspace>--\*.jsonl; the first record
 // is the header {type:"session", id, cwd, name?}. Per-file cache keyed on mtime.
 
+using System.Text;
 using System.Text.Json;
 using PiWebview.Vs.Protocol;
 
@@ -13,7 +14,7 @@ public sealed class SessionStore
     public const string CliFlagsCustomType = "pi-webview-cli-flags";
     public const string SessionSettingsCustomType = "pi-webview-session-settings";
 
-    private readonly Dictionary<string, (long Mtime, SessionInfo Info)> _cache = new();
+    private readonly Dictionary<string, (long Mtime, long Size, SessionInfo Info)> _cache = new();
     private readonly object _cacheGate = new();
 
     public string DefaultSessionDir() => Path.Combine(
@@ -99,37 +100,12 @@ public sealed class SessionStore
         {
             throw new InvalidOperationException("session not found");
         }
-        string? parentId = null;
-        var previousLines = File.ReadAllText(path).TrimEnd().Split('\n');
-        for (var index = previousLines.Length - 1; index >= 0; index--)
-        {
-            var raw = previousLines[index];
-            if (raw.Trim().Length == 0) continue;
-            try
-            {
-                using var previous = JsonDocument.Parse(raw);
-                if (previous.RootElement.TryGetProperty("id", out var id) &&
-                    id.ValueKind == JsonValueKind.String)
-                {
-                    parentId = id.GetString();
-                }
-            }
-            catch (JsonException)
-            {
-                // Keep looking past malformed trailing lines.
-            }
-            if (parentId is not null) break;
-        }
-        var entry = new Dictionary<string, object?>
+        if (!AppendSessionEntry(path, new Dictionary<string, object?>
         {
             ["type"] = "session_info",
             ["id"] = Guid.NewGuid().ToString(),
-            ["parentId"] = parentId,
-            ["timestamp"] = DateTime.UtcNow.ToString("o"),
             ["name"] = sanitized,
-        };
-        File.AppendAllText(path, JsonSerializer.Serialize(entry, ProtocolJson.Options) + "\n");
-        lock (_cacheGate) _cache.Remove(path);
+        })) throw new InvalidOperationException("session not found");
     }
 
     public void DeleteSessionFile(string path)
@@ -222,6 +198,7 @@ public sealed class SessionStore
                     entry.Data is JsonElement data &&
                     data.ValueKind == JsonValueKind.Object)
                 {
+                    flags.Clear();
                     foreach (var prop in data.EnumerateObject())
                     {
                         flags[prop.Name] = prop.Value.Clone();
@@ -236,7 +213,8 @@ public sealed class SessionStore
         return flags;
     }
 
-    public void WriteSessionCliFlags(string path, Dictionary<string, JsonElement> flags) =>
+    // A missing file is normal for an empty session. Other failures reach Apply.
+    public bool WriteSessionCliFlags(string path, Dictionary<string, JsonElement> flags) =>
         AppendSessionCustomEntry(path, CliFlagsCustomType, flags);
 
     // --- per-session webview settings ------------------------------------------
@@ -267,52 +245,112 @@ public sealed class SessionStore
         return settings;
     }
 
-    public void WriteSessionSettings(string path, SessionSettings settings) =>
-        AppendSessionCustomEntry(path, SessionSettingsCustomType, settings);
-
-    private static void AppendSessionCustomEntry(string path, string customType, object data)
+    public void WriteSessionSettings(string path, SessionSettings settings)
     {
-        if (path.Length == 0 || !File.Exists(path)) return;
-        try
-        {
-            // parentId = id of the last entry (the current leaf), like
-            // pi's appendCustomEntry
-            string? parentId = null;
-            var lines = File.ReadAllText(path).TrimEnd().Split('\n');
-            for (var i = lines.Length - 1; i >= 0; i--)
-            {
-                var text = lines[i].Trim();
-                if (text.Length == 0) continue;
-                try
-                {
-                    using var doc = JsonDocument.Parse(text);
-                    if (doc.RootElement.TryGetProperty("id", out var id) &&
-                        id.ValueKind == JsonValueKind.String)
-                    {
-                        parentId = id.GetString();
-                    }
-                }
-                catch (JsonException)
-                {
-                    // unparseable line: keep walking up
-                }
-                break;
-            }
-            var entry = new Dictionary<string, object?>
-            {
-                ["type"] = "custom",
-                ["customType"] = customType,
-                ["data"] = data,
-                ["id"] = Guid.NewGuid().ToString().Substring(0, 8),
-                ["timestamp"] = DateTime.UtcNow.ToString("o"),
-            };
-            if (parentId is not null) entry["parentId"] = parentId;
-            File.AppendAllText(path, JsonSerializer.Serialize(entry, ProtocolJson.Options) + "\n");
-        }
+        try { AppendSessionCustomEntry(path, SessionSettingsCustomType, settings); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // best effort: never break Apply because of a failed write
+            // Per-session UI preferences remain best effort.
         }
+    }
+
+    private bool AppendSessionCustomEntry(string path, string customType, object data) =>
+        AppendSessionEntry(path, new Dictionary<string, object?>
+        {
+            ["type"] = "custom",
+            ["customType"] = customType,
+            ["data"] = data,
+            ["id"] = Guid.NewGuid().ToString().Substring(0, 8),
+        });
+
+    private bool AppendSessionEntry(string path, Dictionary<string, object?> entry)
+    {
+        if (path.Length == 0) return false;
+        FileStream stream;
+        try
+        {
+            stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+        }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+
+        try
+        {
+            using (stream)
+            {
+                var size = stream.Length;
+                var (parentId, needsNewline) = ReadSessionTail(stream, size);
+                if (stream.Seek(0, SeekOrigin.End) != size) throw new IOException("SESSION_TAIL_CHANGED");
+                if (parentId is not null) entry["parentId"] = parentId;
+                entry["timestamp"] = DateTime.UtcNow.ToString("o");
+                var bytes = Encoding.UTF8.GetBytes((needsNewline ? "\n" : "") +
+                    JsonSerializer.Serialize(entry, ProtocolJson.Options) + "\n");
+                stream.Write(bytes, 0, bytes.Length);
+            }
+            return true;
+        }
+        finally
+        {
+            lock (_cacheGate) _cache.Remove(path);
+        }
+    }
+
+    private static (string? ParentId, bool NeedsNewline) ReadSessionTail(FileStream stream, long size)
+    {
+        var buffer = new byte[64 * 1024];
+        var fragments = new Stack<byte[]>();
+        var needsNewline = false;
+
+        // The last record can span blocks. Decode only once it is assembled.
+        string? EntryId(int start, int count)
+        {
+            try
+            {
+                if (count == 0 && fragments.Count == 0) return null;
+                using var line = new MemoryStream();
+                line.Write(buffer, start, count);
+                foreach (var fragment in fragments) line.Write(fragment, 0, fragment.Length);
+                using var doc = JsonDocument.Parse(new ReadOnlyMemory<byte>(line.GetBuffer(), 0, (int)line.Length));
+                var root = doc.RootElement;
+                return root.ValueKind == JsonValueKind.Object &&
+                    !(root.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String && type.GetString() == "session") &&
+                    root.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String
+                    ? id.GetString()
+                    : null;
+            }
+            catch (JsonException) { return null; }
+            finally { fragments.Clear(); }
+        }
+
+        for (var end = size; end > 0;)
+        {
+            var length = (int)Math.Min(end, buffer.Length);
+            var start = end - length;
+            stream.Position = start;
+            for (var offset = 0; offset < length;)
+            {
+                var read = stream.Read(buffer, offset, length - offset);
+                if (read == 0) throw new EndOfStreamException("SESSION_TAIL_CHANGED");
+                offset += read;
+            }
+            if (end == size) needsNewline = buffer[length - 1] != '\n';
+            var lineEnd = length;
+            for (var i = length - 1; i >= 0; i--)
+            {
+                if (buffer[i] != '\n') continue;
+                var parentId = EntryId(i + 1, lineEnd - i - 1);
+                if (!string.IsNullOrEmpty(parentId)) return (parentId, needsNewline);
+                lineEnd = i;
+            }
+            if (lineEnd > 0)
+            {
+                var fragment = new byte[lineEnd];
+                Buffer.BlockCopy(buffer, 0, fragment, 0, lineEnd);
+                fragments.Push(fragment);
+            }
+            end = start;
+        }
+        return (EntryId(0, 0), needsNewline);
     }
 
     // --- internals --------------------------------------------------------------
@@ -321,28 +359,32 @@ public sealed class SessionStore
 
     private static IEnumerable<Entry?> ReadEntries(string path)
     {
-        var result = new List<Entry?>();
-        var content = File.ReadAllText(path);
-        foreach (var raw in content.Split('\n'))
+        foreach (var raw in ReadSessionLines(path))
         {
-            if (raw.Trim().Length == 0) continue;
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            Entry? entry = null;
             try
             {
                 using var doc = JsonDocument.Parse(raw);
                 var root = doc.RootElement;
-                result.Add(new Entry(
+                if (root.ValueKind != JsonValueKind.Object) continue;
+                entry = new Entry(
                     root.TryGetProperty("type", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null,
                     root.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) ? n : null,
                     root.TryGetProperty("customType", out var ct) && ct.ValueKind == JsonValueKind.String ? ct.GetString() : null,
                     root.TryGetProperty("data", out var d) ? d.Clone() : null,
-                    raw));
+                    raw);
             }
-            catch (JsonException)
-            {
-                result.Add(null);
-            }
+            catch (JsonException) { }
+            yield return entry;
         }
-        return result;
+    }
+
+    private static IEnumerable<string> ReadSessionLines(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        while (reader.ReadLine() is { } line) yield return line;
     }
 
     private SessionInfo CachedSessionInfo(string path)
@@ -361,7 +403,7 @@ public sealed class SessionStore
         }
         lock (_cacheGate)
         {
-            if (_cache.TryGetValue(path, out var hit) && hit.Mtime == mtime) return hit.Info;
+            if (_cache.TryGetValue(path, out var hit) && hit.Mtime == mtime && hit.Size == sizeBytes) return hit.Info;
         }
         var info = new SessionInfo
         {
@@ -369,29 +411,24 @@ public sealed class SessionStore
             SizeBytes = sizeBytes == 0 ? null : sizeBytes,
             Mtime = mtime == 0 ? null : mtime
         };
-        FillSessionInfo(path, info);
-        lock (_cacheGate) _cache[path] = (mtime, info);
+        try { FillSessionInfo(path, info); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return info;
+        }
+        lock (_cacheGate) _cache[path] = (mtime, sizeBytes, info);
         return info;
     }
 
     private static void FillSessionInfo(string path, SessionInfo info)
     {
-        string content;
-        try
-        {
-            content = File.ReadAllText(path);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return;
-        }
         var nodes = new Dictionary<string, (string? ParentId, SessionModel? Model)>();
         string? leafId = null;
         var count = 0;
         var compactionCount = 0;
         long? lastActivity = null;
         long? lastEventAt = null;
-        foreach (var raw in content.Split('\n'))
+        foreach (var raw in ReadSessionLines(path))
         {
             if (raw.Trim().Length == 0) continue;
             JsonDocument doc;
@@ -406,6 +443,7 @@ public sealed class SessionStore
             using (doc)
             {
                 var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) continue;
                 var type = root.TryGetProperty("type", out var t) && t.ValueKind == JsonValueKind.String
                     ? t.GetString()
                     : null;
@@ -501,6 +539,7 @@ public sealed class SessionStore
                 info.Model = node.Model;
                 break;
             }
+            nodes.Remove(leafId); // Stop on a cyclic parent chain in a damaged session.
             leafId = node.ParentId;
         }
         if (count > 0) info.MessageCount = count;

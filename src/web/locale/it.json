@@ -232,6 +232,8 @@
     "settings": "Impostazioni",
     "settingsApplyHint": "Modifiche in sospeso.",
     "settingsApplying": "Applicazione in corso…",
+    "settingsSessionChanged": "La sessione è cambiata durante il salvataggio delle opzioni di avvio. Attendi che la scrittura finisca, poi riprova.",
+    "settingsApplyTimeout": "Pi Webview non ha confermato le modifiche in tempo. Controlla i valori attuali prima di riprovare.",
     "settingsApplyRestartWarn": "L’elaborazione in corso verrà interrotta per applicare tutte le modifiche e riavviare l’interfaccia o la sessione. Continuare?",
     "settingsNotificationsDefault": "Nuove sessioni",
     "settingsNotificationsGroup": "Notifiche",

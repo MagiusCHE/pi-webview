@@ -28,6 +28,7 @@ import {
   renameSessionFile,
   deleteSessionFile,
   readSessionCliFlags,
+  writeSessionCliFlags,
   readSessionSettings,
   writeSessionSettings,
 } from "../src/bridge/sessions.ts";
@@ -99,6 +100,92 @@ test("large JSONL sessions keep their workspace, id and launch metadata without 
     assert.equal(readFileSync(path, "utf8"), content);
   } finally {
     wholeFile.mock.restore();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("saving launch flags reads only the tail, preserves a split UTF-8 parent and separates a truncated record", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-webview-flag-tail-"));
+  const path = join(root, "session.jsonl");
+  const brokenTail = '\r\n\r\n{"type":';
+  const tailEnd = `","type":"message"}${brokenTail}`;
+  const tailStart = '🎮","padding":"';
+  // Put the first byte of the parent id's last character in the older block.
+  const padding = "x".repeat(64 * 1024 + 1 - Buffer.byteLength(tailStart + tailEnd));
+  const before = `${header("flags-id", "/work/example")}\n${"x".repeat(4 * 1024 * 1024)}\n{"id":"root-${tailStart}${padding}${tailEnd}`;
+  writeFileSync(path, before);
+  const wholeFile = t.mock.method(fs, "readFileSync");
+  const positionalRead = t.mock.method(fs, "readSync");
+  syncBuiltinESMExports();
+  try {
+    assert.equal(writeSessionCliFlags(path, { "session-control": true }), true);
+    assert.equal(wholeFile.mock.callCount(), 0);
+    assert.equal(positionalRead.mock.callCount(), 2);
+    const after = readFileSync(path, "utf8");
+    assert.ok(after.startsWith(before + "\n"));
+    const entry = JSON.parse(after.slice(before.length + 1));
+    assert.equal(entry.parentId, "root-🎮");
+    assert.deepEqual(readSessionCliFlags(path), { "session-control": true });
+    assert.equal(writeSessionCliFlags(path, {}), true);
+    assert.deepEqual(readSessionCliFlags(path), {});
+  } finally {
+    wholeFile.mock.restore();
+    positionalRead.mock.restore();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("saving launch flags on a new session defers persistence but existing write failures propagate", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-webview-flag-save-"));
+  const path = join(root, "session.jsonl");
+  assert.equal(writeSessionCliFlags(path, { "session-control": true }), false);
+  assert.equal(existsSync(path), false);
+  writeFileSync(path, header("empty", "/work/example"));
+  const append = t.mock.method(fs, "appendFileSync", () => {
+    throw new Error("disk full");
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(
+      () => writeSessionCliFlags(path, { "session-control": true }),
+      /disk full/,
+    );
+    assert.equal(readFileSync(path, "utf8"), header("empty", "/work/example"));
+    append.mock.restore();
+    syncBuiltinESMExports();
+    assert.equal(writeSessionCliFlags(path, { "session-control": true }), true);
+    const entry = JSON.parse(readFileSync(path, "utf8").split("\n")[1]!);
+    assert.equal(entry.parentId, undefined, "the session header is not a branch entry");
+  } finally {
+    append.mock.restore();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("saving launch flags rejects a stale parent when Pi appends concurrently", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-webview-flag-parent-"));
+  const path = join(root, "session.jsonl");
+  const initial = `${header("flags-id", "/work/example")}\n{"type":"message","id":"m1"}\n`;
+  const concurrent = '{"type":"message","id":"m2","parentId":"m1"}\n';
+  writeFileSync(path, initial);
+  const readSync = fs.readSync;
+  const read = t.mock.method(fs, "readSync", (...args: Parameters<typeof readSync>) => {
+    const result = readSync(...args);
+    appendFileSync(path, concurrent);
+    return result;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(
+      () => writeSessionCliFlags(path, { "session-control": true }),
+      /SESSION_TAIL_CHANGED/,
+    );
+    assert.equal(readFileSync(path, "utf8"), initial + concurrent);
+  } finally {
+    read.mock.restore();
     syncBuiltinESMExports();
     rmSync(root, { recursive: true, force: true });
   }

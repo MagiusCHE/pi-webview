@@ -87,16 +87,10 @@ public static class IdeBridge
                             return;
                         }
                     }
+                    var next = req.Flags is not null ? host.StageCliFlags(req.SessionPath, req.Flags) : null;
                     host.PostIdeResponse(Ok(req,
                         new Dictionary<string, object?> { ["needsRestart"] = true }));
-                    if (req.Flags is not null)
-                    {
-                        await host.ApplyCliFlagsAsync(req.SessionPath, req.Flags).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        await host.RestartPiAsync().ConfigureAwait(false);
-                    }
+                    await host.RestartPiAsync(next).ConfigureAwait(false);
                     return;
                 }
                 case "setSetting":
@@ -196,8 +190,9 @@ public static class IdeBridge
                 case "setCliFlags":
                 {
                     if (req.Flags is null) { host.PostIdeResponse(Fail(req, "setCliFlags: missing flags")); return; }
-                    host.PostIdeResponse(Ok(req, new Dictionary<string, object?> { ["flags"] = req.Flags }));
-                    await host.ApplyCliFlagsAsync(req.SessionPath, req.Flags).ConfigureAwait(false);
+                    var next = host.StageCliFlags(req.SessionPath, req.Flags);
+                    host.PostIdeResponse(Ok(req, new Dictionary<string, object?> { ["flags"] = next }));
+                    await host.RestartPiAsync(next).ConfigureAwait(false);
                     return;
                 }
                 case "forkSession":

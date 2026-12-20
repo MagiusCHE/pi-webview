@@ -754,13 +754,12 @@ function main(): void {
       next: CliFlags,
       requestedPath?: string,
     ): string | undefined => {
-      const sessionPath = requestedPath ?? currentSessionPath;
-      if (sessionPath) writeSessionCliFlags(sessionPath, next);
+      const path = requestedPath ?? currentSessionPath;
+      const saved = path && writeSessionCliFlags(path, next);
       activeCliFlags = { ...next };
-      currentSessionPath = sessionPath;
-      cliFlagsNeedSessionPersistence =
-        !sessionPath && Object.keys(activeCliFlags).length > 0;
-      return sessionPath;
+      currentSessionPath = saved ? path : undefined;
+      cliFlagsNeedSessionPersistence = !saved && Object.keys(next).length > 0;
+      return currentSessionPath;
     };
 
     const handleIde = (req: IdeRequest): void => {
@@ -775,12 +774,18 @@ function main(): void {
         return;
       }
       if (req.type === "storeSession") {
-        if (cliFlagsNeedSessionPersistence) {
-          writeSessionCliFlags(req.path, activeCliFlags);
-          cliFlagsNeedSessionPersistence = false;
-        }
         currentSessionPath = req.path;
-        respond(req.id ?? "", { ok: true });
+        try {
+          if (cliFlagsNeedSessionPersistence) {
+            cliFlagsNeedSessionPersistence = !writeSessionCliFlags(
+              req.path,
+              activeCliFlags,
+            );
+          }
+          respond(req.id ?? "", { ok: true });
+        } catch (error) {
+          respond(req.id ?? "", { ok: false, error: String(error) });
+        }
         return;
       }
       if (req.type === "getSessionSettings") {
@@ -835,13 +840,6 @@ function main(): void {
             },
           }),
         );
-        return;
-      }
-      if (req.type === "setCliFlags") {
-        const next = req.flags ?? {};
-        const sessionPath = stageCliFlags(next, req.sessionPath);
-        respond(req.id ?? "", { ok: true, data: { flags: next } });
-        restartPi(sessionPath, next);
         return;
       }
       if (req.type === "getBalance") {
@@ -973,12 +971,12 @@ function main(): void {
         });
         return;
       }
-      if (req.type === "applySettings") {
+      if (req.type === "applySettings" || req.type === "setCliFlags") {
         const ctx = {
           workspace: workspaceDir,
           workspaceTrusted: trust.isTrusted(),
         };
-        if (req.settings.length > 0) {
+        if (req.type === "applySettings" && req.settings.length > 0) {
           const result = setPiSettingsFile(req.settings, ctx);
           if (!result.ok) {
             respond(req.id ?? "", {
@@ -988,12 +986,20 @@ function main(): void {
             return;
           }
         }
-        const flagsProvided = req.flags !== undefined;
-        const nextFlags = flagsProvided ? req.flags! : activeCliFlags;
-        const sessionPath = flagsProvided
-          ? stageCliFlags(nextFlags, req.sessionPath)
-          : currentSessionPath;
-        respond(req.id ?? "", { ok: true, data: { needsRestart: true } });
+        const nextFlags = req.flags ?? activeCliFlags;
+        let sessionPath = currentSessionPath;
+        try {
+          if (req.flags !== undefined)
+            sessionPath = stageCliFlags(nextFlags, req.sessionPath);
+        } catch (error) {
+          respond(req.id ?? "", { ok: false, error: String(error) });
+          return;
+        }
+        respond(req.id ?? "", {
+          ok: true,
+          data:
+            req.type === "applySettings" ? { needsRestart: true } : { flags: nextFlags },
+        });
         restartPi(sessionPath, nextFlags);
         return;
       }

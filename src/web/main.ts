@@ -2378,6 +2378,7 @@ let cliDirty = false;
 let savedBrowserServerUrl = "";
 let browserServerUrlReady = false;
 let applyingSettings = false;
+let settingsApplyError = "";
 /** Staged pi.dev changes are applied by the single settings footer action. */
 const pendingPiSettings = new Map<string, unknown>();
 
@@ -2397,7 +2398,11 @@ function updateSettingsApplyState(): void {
     pendingPiSettings.size,
   );
   els.settingsApplyRow.hidden = !dirty;
-  els.settingsApplyHint.textContent = dirty ? t("settingsApplyHint") : "";
+  els.settingsApplyHint.textContent = !dirty
+    ? ""
+    : applyingSettings
+      ? t("settingsApplying")
+      : settingsApplyError || t("settingsApplyHint");
 }
 
 // current values in the form (flag → value): only the REALLY set ones
@@ -2826,8 +2831,8 @@ async function applyAllSettings(): Promise<void> {
   if (applyingSettings) return;
   const pending = [...pendingPiSettings.entries()];
   const browserChanged = browserServerUrlDirty();
-  const flagsChanged = cliDirty;
-  if (!browserChanged && !flagsChanged && pending.length === 0) return;
+  const flags = cliDirty ? currentCliValues() : undefined;
+  if (!browserChanged && !flags && pending.length === 0) return;
 
   const rpcChanges: Array<{ setting: PiSetting; value: unknown }> = [];
   const fileChanges: Array<{ key: string; value: unknown }> = [];
@@ -2837,7 +2842,7 @@ async function applyAllSettings(): Promise<void> {
     if (setting.source === "pi-rpc") rpcChanges.push({ setting, value });
     else fileChanges.push({ key, value });
   }
-  const needsRestart = browserChanged || flagsChanged || fileChanges.length > 0;
+  const needsRestart = browserChanged || flags !== undefined || fileChanges.length > 0;
   if (working && needsRestart) {
     const ok = await showConfirm(t("settingsApplyRestartWarn"));
     if (!ok) return;
@@ -2845,23 +2850,27 @@ async function applyAllSettings(): Promise<void> {
   }
 
   applyingSettings = true;
+  settingsApplyError = "";
   els.settingsApply.disabled = true;
-  els.settingsApplyHint.textContent = t("settingsApplying");
+  updateSettingsApplyState();
   try {
     for (const change of rpcChanges) {
       await applyRpcSetting(change.setting, change.value);
       change.setting.value = change.value;
     }
 
-    if (fileChanges.length > 0 || flagsChanged) {
+    if (fileChanges.length > 0 || flags) {
       const result = await ideRequest({
         type: "applySettings",
         settings: fileChanges,
-        ...(flagsChanged ? { flags: currentCliValues() } : {}),
+        ...(flags ? { flags } : {}),
         ...(currentSessionPath ? { sessionPath: currentSessionPath } : {}),
       });
       if (!result?.ok) {
-        els.settingsApplyHint.textContent = result?.error ?? t("piSettingSetFailed");
+        const error = result?.error;
+        settingsApplyError = error?.endsWith("SESSION_TAIL_CHANGED")
+          ? t("settingsSessionChanged")
+          : (error ?? t(result ? "piSettingSetFailed" : "settingsApplyTimeout"));
         addStatusLine(t("piSettingSetFailed"));
         return;
       }
@@ -2869,9 +2878,9 @@ async function applyAllSettings(): Promise<void> {
         const setting = piSettings.find((candidate) => candidate.key === change.key);
         if (setting) setting.value = change.value;
       }
-      if (flagsChanged) {
-        savedCliValues = currentCliValues();
-        cliDirty = false;
+      if (flags) {
+        savedCliValues = flags;
+        setCliDirty();
       }
     }
 
@@ -2929,6 +2938,7 @@ function openSettings(): void {
 }
 
 function closeSettings(): void {
+  settingsApplyError = "";
   els.settingsModal.hidden = true;
   els.settingsBtn.setAttribute("aria-expanded", "false");
   // Staged restart-sensitive changes are discarded when the dialog closes
@@ -8213,13 +8223,6 @@ function renderRpcEvent(evt: RpcEvent): void {
     // a terminal /login (or a new provider) changes the model list
     void warnWhenNoModelsAvailable();
     updateSendButton();
-    // A unified Apply may have changed launch flags; keep its single dirty
-    // state aligned while preserving edits staged during unrelated restarts.
-    if (applyingSettings && cliDirty) {
-      savedCliValues = currentCliValues();
-      cliDirty = false;
-      updateSettingsApplyState();
-    }
     if (compacting) finishCompaction(true, "restart");
     void (async () => {
       await requestConfig();
